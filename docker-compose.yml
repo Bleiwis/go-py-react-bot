@@ -1,0 +1,18 @@
+version: '3.8'
+services:
+  trading-bot:
+    build: .
+    container_name: trading-bot
+    ports:
+      - "8080:8080"   # Go backend
+      - "50051:50051" # gRPC
+      - "5173:5173"   # Frontend
+    environment:
+      - TRADING_MODE=spot
+      - INITIAL_EQUITY=100
+      - CAPITAL_USAGE_PCT=1.0
+      - SYMBOL=AVNTUSDT
+      - DATA_FILE=../historicals/extracted/2026-05-26_AVNTUSDT_ob200.data
+    volumes:
+      - ./historicals:/app/historicals:ro
+    restart: unless-stopped

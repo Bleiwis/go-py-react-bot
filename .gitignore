@@ -1,0 +1,50 @@
+# Logs and temporary files
+*.log
+go_backend.log
+python_client.log
+
+# Environment variables and API keys
+.env
+.env.*
+
+# State files (local persistence)
+python-state.json
+backend-state.json
+
+# Large datasets / Historical data
+historicals/extracted/
+*.data
+*.npz
+
+# Python (Virtual Environment & Caches)
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.poetry.lock
+Pipfile.lock
+
+# Node / React (Frontend build & dependencies)
+frontend/node_modules/
+frontend/dist/
+.eslintcache
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Go binaries and build artifacts
+backend-go/backend-go
+backend-go/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Editor / System files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

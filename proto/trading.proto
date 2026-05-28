@@ -1,0 +1,106 @@
+syntax = "proto3";
+
+package trading;
+
+option go_package = "github.com/lewisbernal/trading-bot/backend-go/grpc/trading";
+
+// Represents a price and quantity level in the order book.
+message LimitLevel {
+  double price = 1;
+  double quantity = 2;
+}
+
+// OrderBookDelta represents the incremental changes in prices/volumes.
+message OrderBookDelta {
+  string symbol = 1;
+  uint64 timestamp_ns = 2;
+  repeated LimitLevel bids = 3;
+  repeated LimitLevel asks = 4;
+  uint64 sequence_number = 5;
+}
+
+// TradeSignal represents a buy/sell instruction from Python to Go.
+message TradeSignal {
+  string signal_id = 1;
+  string symbol = 2;
+  
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    BUY = 1;
+    SELL = 2;
+    KILL_SWITCH = 3;
+    CANCEL = 4;
+  }
+  Action action = 3;
+  
+  double price = 4;
+  double quantity = 5;
+  
+  enum OrderType {
+    ORDER_TYPE_UNSPECIFIED = 0;
+    LIMIT = 1;
+    MARKET = 2;
+  }
+  OrderType type = 6;
+  
+  uint64 timestamp_ns = 7;
+}
+
+// OrderState represents the execution/state updates returned to Python.
+message OrderState {
+  string signal_id = 1;
+  string order_id = 2;
+  string symbol = 3;
+  
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    PENDING = 1;
+    FILLED = 2;
+    PARTIALLY_FILLED = 3;
+    CANCELLED = 4;
+    REJECTED = 5;
+  }
+  Status status = 4;
+  
+  double average_filled_price = 5;
+  double filled_quantity = 6;
+  double remaining_quantity = 7;
+  string message = 8;
+  uint64 timestamp_ns = 9;
+}
+
+// MarketDataRequest is sent by Python to start the stream.
+message MarketDataRequest {
+  string symbol = 1;
+}
+
+message FillEvent {
+  string order_id = 1;
+  string symbol = 2;
+  string side = 3;
+  double price = 4;
+  double quantity = 5;
+  double fee = 6;
+  uint64 timestamp_ns = 7;
+}
+
+message EOFEvent {
+  uint64 total_frames = 1;
+  uint64 timestamp_ns = 2;
+}
+
+message MarketEvent {
+  oneof event {
+    OrderBookDelta delta = 1;
+    FillEvent fill = 2;
+    EOFEvent eof = 3;
+  }
+}
+
+service TradingService {
+  // Go streams MarketEvent to Python
+  rpc StreamMarketData(stream MarketDataRequest) returns (stream MarketEvent);
+
+  // Python sends TradeSignal to Go, receiving OrderState
+  rpc SendTradeSignal(TradeSignal) returns (OrderState);
+}

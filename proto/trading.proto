@@ -72,6 +72,7 @@ message OrderState {
 // MarketDataRequest is sent by Python to start the stream.
 message MarketDataRequest {
   string symbol = 1;
+  uint64 timestamp_ns = 2;
 }
 
 message FillEvent {
@@ -89,11 +90,18 @@ message EOFEvent {
   uint64 timestamp_ns = 2;
 }
 
+message ConfigEvent {
+  double wall_sensitivity = 1;
+  double std_threshold = 2;
+  uint64 timestamp_ns = 3;
+}
+
 message MarketEvent {
   oneof event {
     OrderBookDelta delta = 1;
     FillEvent fill = 2;
     EOFEvent eof = 3;
+    ConfigEvent config = 4;
   }
 }
 

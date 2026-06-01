@@ -64,7 +64,21 @@ class TradingClient:
             ('grpc.max_receive_message_length', self.max_message_length)
         ]
 
-        self.state_file = "python-state.json"
+        self.symbol = os.getenv("SYMBOL", "BTCUSDT")
+        self.state_file = f"python-state-{self.symbol}.json"
+        
+        # Dynamic configuration parameters
+        self.wall_sensitivity = 0.20
+        self.std_threshold = 2.5
+        
+        self.buy_walls_history = {}
+        self.sell_walls_history = {}
+        
+        self.prev_bid_price = 0.0
+        self.prev_bid_qty = 0.0
+        self.prev_ask_price = 0.0
+        self.prev_ask_qty = 0.0
+        
         self.load_state()
 
     def save_state(self):
@@ -202,15 +216,20 @@ class TradingClient:
         current_trade_qty = self.base_trade_qty
         
         while self.running:
+            if os.getppid() == 1:
+                logger.warning("Parent process died (adopted by init/PID 1). Exiting strategy client.")
+                self.running = False
+                break
             try:
                 self._connect()
                 logger.info(f"Subscribing to MarketData stream for {symbol}...")
 
                 def request_iter():
                     # Bidi stream: send initial subscription and keep stream open.
-                    yield trading_pb2.MarketDataRequest(symbol=symbol)
+                    yield trading_pb2.MarketDataRequest(symbol=symbol, timestamp_ns=time.time_ns())
                     while self.running:
                         time.sleep(1.0)
+                        yield trading_pb2.MarketDataRequest(symbol="", timestamp_ns=time.time_ns())
                 
                 # Stream iteration
                 stream = self.stub.StreamMarketData(request_iter())
@@ -229,6 +248,12 @@ class TradingClient:
                         continue
                     elif event.HasField("eof"):
                         logger.info("EOF event received from backend stream")
+                        continue
+                    elif event.HasField("config"):
+                        config = event.config
+                        self.wall_sensitivity = config.wall_sensitivity
+                        self.std_threshold = config.std_threshold
+                        logger.info(f"⚙️ Dynamic Config: wall_sensitivity={self.wall_sensitivity:.2f}, std_threshold={self.std_threshold:.2f}")
                         continue
                     else:
                         continue
@@ -262,19 +287,33 @@ class TradingClient:
                         
                         if not is_simulated_vacuum:
                             if self.active_position_side == "BUY":
-                                # Long position protecting wall is on Bids
-                                idx = np.where(bids_prices == self.protecting_wall_price)[0]
-                                if len(idx) > 0:
-                                    wall_qty = bids_qtys[idx[0]]
+                                # Long position: protecting wall is on Bids.
+                                # Check if wall is within the visible snapshot range
+                                if len(bids_prices) > 0 and self.protecting_wall_price >= bids_prices[-1]:
+                                    idx = np.where(bids_prices == self.protecting_wall_price)[0]
+                                    if len(idx) > 0:
+                                        wall_qty = bids_qtys[idx[0]]
+                                    else:
+                                        wall_qty = 0.0
+                                else:
+                                    # Wall is deeper than visible snapshot (price moved up/in our favor)
+                                    wall_qty = self.protecting_wall_initial_qty
                             else:
-                                # Short position protecting wall is on Asks
-                                idx = np.where(asks_prices == self.protecting_wall_price)[0]
-                                if len(idx) > 0:
-                                    wall_qty = asks_qtys[idx[0]]
+                                # Short position: protecting wall is on Asks.
+                                # Check if wall is within the visible snapshot range
+                                if len(asks_prices) > 0 and self.protecting_wall_price <= asks_prices[-1]:
+                                    idx = np.where(asks_prices == self.protecting_wall_price)[0]
+                                    if len(idx) > 0:
+                                        wall_qty = asks_qtys[idx[0]]
+                                    else:
+                                        wall_qty = 0.0
+                                else:
+                                    # Wall is deeper than visible snapshot (price moved down/in our favor)
+                                    wall_qty = self.protecting_wall_initial_qty
                                     
                         # Trigger Kill-Switch if wall drops by > 80% (or triggers simulated hazard)
-                        if is_simulated_vacuum or (wall_qty < 0.20 * self.protecting_wall_initial_qty):
-                            logger.error("🚨 SUDDEN ORDER BOOK VACUUM DETECTED! Protecting wall disappeared!")
+                        if is_simulated_vacuum or (wall_qty < self.wall_sensitivity * self.protecting_wall_initial_qty):
+                            logger.error(f"🚨 SUDDEN ORDER BOOK VACUUM DETECTED! Protecting wall at {self.protecting_wall_price} disappeared or dropped from {self.protecting_wall_initial_qty} to {wall_qty}!")
                             self.simulated_vacuum_trigger_time = 0.0
                             # Dispatch Emergency exit signal
                             self.send_trade_signal("KILL_SWITCH", symbol, 0.0, self.active_position_qty)
@@ -286,9 +325,27 @@ class TradingClient:
                     # 2. Run JIT-compiled analysis
                     obi = math_utils.calculate_weighted_obi(bids_prices, bids_qtys, asks_prices, asks_qtys)
                     
+                    # Calculate OFI (Order Flow Imbalance) between consecutive states
+                    ofi = 0.0
+                    curr_bid_price = bids_prices[0]
+                    curr_bid_qty = bids_qtys[0]
+                    curr_ask_price = asks_prices[0]
+                    curr_ask_qty = asks_qtys[0]
+                    
+                    if self.prev_bid_price > 0.0 and self.prev_ask_price > 0.0:
+                        ofi = math_utils.calculate_ofi(
+                            self.prev_bid_price, self.prev_bid_qty, curr_bid_price, curr_bid_qty,
+                            self.prev_ask_price, self.prev_ask_qty, curr_ask_price, curr_ask_qty
+                        )
+                    
+                    self.prev_bid_price = curr_bid_price
+                    self.prev_bid_qty = curr_bid_qty
+                    self.prev_ask_price = curr_ask_price
+                    self.prev_ask_qty = curr_ask_qty
+
                     # Detect passive walls (volume spikes)
-                    buy_wall_idx = math_utils.detect_walls(bids_prices, bids_qtys, std_threshold=2.5)
-                    sell_wall_idx = math_utils.detect_walls(asks_prices, asks_qtys, std_threshold=2.5)
+                    buy_wall_idx = math_utils.detect_walls(bids_prices, bids_qtys, std_threshold=self.std_threshold)
+                    sell_wall_idx = math_utils.detect_walls(asks_prices, asks_qtys, std_threshold=self.std_threshold)
                     
                     buy_walls_p = bids_prices[buy_wall_idx]
                     buy_walls_q = bids_qtys[buy_wall_idx]
@@ -300,59 +357,115 @@ class TradingClient:
                     # Periodic logging of analysis
                     if delta.sequence_number % 500 == 0:
                         logger.info(
-                            f"LOB #{delta.sequence_number} | Mid: {nominal_mid:.2f} | WallMid: {wall_mid:.2f} | OBI: {obi:.4f} | "
+                            f"LOB #{delta.sequence_number} | Mid: {nominal_mid:.2f} | WallMid: {wall_mid:.2f} | OBI: {obi:.4f} | OFI: {ofi:.2f} | "
                             f"Active Risk Exposure: {current_trade_qty:.4f}"
                         )
                         
-                    # 3. Signal Engine (Penny Jumping)
+                    # 3. Signal Engine (Wall Maturity Filter + Order Layering)
                     now = time.time()
+                    
+                    # Update active wall history to filter spoofing
+                    current_buy_wall_prices = set(buy_walls_p)
+                    self.buy_walls_history = {p: t for p, t in self.buy_walls_history.items() if p in current_buy_wall_prices}
+                    for p in buy_walls_p:
+                        if p not in self.buy_walls_history:
+                            self.buy_walls_history[p] = now
+                            
+                    current_sell_wall_prices = set(sell_walls_p)
+                    self.sell_walls_history = {p: t for p, t in self.sell_walls_history.items() if p in current_sell_wall_prices}
+                    for p in sell_walls_p:
+                        if p not in self.sell_walls_history:
+                            self.sell_walls_history[p] = now
+
                     if not self.in_position and (now - self.last_signal_time > 5.0):
-                        # Buy Signal: Strong positive OBI + Buy Wall
+                        # Buy Signal: Strong positive OBI + Buy Wall that has matured for >= 2.0s
                         if obi > 0.35 and len(buy_walls_p) > 0:
                             highest_buy_wall = np.max(buy_walls_p)
-                            idx = np.where(buy_walls_p == highest_buy_wall)[0][0]
-                            entry_price = highest_buy_wall + self._entry_offset(nominal_mid)
+                            wall_age = now - self.buy_walls_history.get(highest_buy_wall, now)
                             
-                            if entry_price < asks_prices[0]:
-                                self.last_signal_time = now
-                                self.protecting_wall_price = highest_buy_wall
-                                self.protecting_wall_initial_qty = buy_walls_q[idx]
-                                self.save_state()
+                            if wall_age >= 2.0:
+                                idx = np.where(buy_walls_p == highest_buy_wall)[0][0]
+                                entry_price = highest_buy_wall + self._entry_offset(nominal_mid)
                                 
-                                threading.Thread(
-                                    target=self.send_trade_signal,
-                                    args=("BUY", delta.symbol, entry_price, current_trade_qty, "LIMIT"),
-                                    daemon=True
-                                ).start()
-                                
-                        # Sell Signal: Strong negative OBI + Sell Wall
+                                if entry_price < asks_prices[0]:
+                                    self.last_signal_time = now
+                                    self.protecting_wall_price = highest_buy_wall
+                                    self.protecting_wall_initial_qty = buy_walls_q[idx]
+                                    self.save_state()
+                                    
+                                    total_val = entry_price * current_trade_qty
+                                    if total_val >= 15.0:
+                                        logger.info(f"🧱 Wall matured ({wall_age:.1f}s) at {highest_buy_wall:.6f}. Placing 3 layered buy orders.")
+                                        layers = [
+                                            (entry_price, current_trade_qty * 0.40),
+                                            (entry_price - self._entry_offset(nominal_mid), current_trade_qty * 0.35),
+                                            (highest_buy_wall, current_trade_qty * 0.25)
+                                        ]
+                                        for lp, lq in layers:
+                                            threading.Thread(
+                                                target=self.send_trade_signal,
+                                                args=("BUY", delta.symbol, lp, lq, "LIMIT"),
+                                                daemon=True
+                                            ).start()
+                                    else:
+                                        logger.info(f"🧱 Wall matured ({wall_age:.1f}s) at {highest_buy_wall:.6f}. Placing single buy order.")
+                                        threading.Thread(
+                                            target=self.send_trade_signal,
+                                            args=("BUY", delta.symbol, entry_price, current_trade_qty, "LIMIT"),
+                                            daemon=True
+                                        ).start()
+                                        
+                        # Sell Signal: Strong negative OBI + Sell Wall that has matured for >= 2.0s
                         elif obi < -0.35 and len(sell_walls_p) > 0:
                             lowest_sell_wall = np.min(sell_walls_p)
-                            idx = np.where(sell_walls_p == lowest_sell_wall)[0][0]
-                            entry_price = lowest_sell_wall - self._entry_offset(nominal_mid)
+                            wall_age = now - self.sell_walls_history.get(lowest_sell_wall, now)
                             
-                            if entry_price > bids_prices[0]:
-                                self.last_signal_time = now
-                                self.protecting_wall_price = lowest_sell_wall
-                                self.protecting_wall_initial_qty = sell_walls_q[idx]
-                                self.save_state()
+                            if wall_age >= 2.0:
+                                idx = np.where(sell_walls_p == lowest_sell_wall)[0][0]
+                                entry_price = lowest_sell_wall - self._entry_offset(nominal_mid)
                                 
-                                threading.Thread(
-                                    target=self.send_trade_signal,
-                                    args=("SELL", delta.symbol, entry_price, current_trade_qty, "LIMIT"),
-                                    daemon=True
-                                ).start()
+                                if entry_price > bids_prices[0]:
+                                    self.last_signal_time = now
+                                    self.protecting_wall_price = lowest_sell_wall
+                                    self.protecting_wall_initial_qty = sell_walls_q[idx]
+                                    self.save_state()
+                                    
+                                    total_val = entry_price * current_trade_qty
+                                    if total_val >= 15.0:
+                                        logger.info(f"🧱 Wall matured ({wall_age:.1f}s) at {lowest_sell_wall:.6f}. Placing 3 layered sell orders.")
+                                        layers = [
+                                            (entry_price, current_trade_qty * 0.40),
+                                            (entry_price + self._entry_offset(nominal_mid), current_trade_qty * 0.35),
+                                            (lowest_sell_wall, current_trade_qty * 0.25)
+                                        ]
+                                        for lp, lq in layers:
+                                            threading.Thread(
+                                                target=self.send_trade_signal,
+                                                args=("SELL", delta.symbol, lp, lq, "LIMIT"),
+                                                daemon=True
+                                            ).start()
+                                    else:
+                                        logger.info(f"🧱 Wall matured ({wall_age:.1f}s) at {lowest_sell_wall:.6f}. Placing single sell order.")
+                                        threading.Thread(
+                                            target=self.send_trade_signal,
+                                            args=("SELL", delta.symbol, entry_price, current_trade_qty, "LIMIT"),
+                                            daemon=True
+                                        ).start()
                         
             except grpc.RpcError as e:
-                if not self.running:
+                if not self.running or os.getppid() == 1:
                     break
                 logger.error(f"Stream error: {e.code()} - {e.details()}")
             except Exception as e:
-                if not self.running:
+                if not self.running or os.getppid() == 1:
                     break
                 logger.error(f"Unexpected connection issue: {e}")
             
             # Backoff before reconnecting
+            if os.getppid() == 1:
+                logger.warning("Parent process died (adopted by init/PID 1). Exiting strategy client.")
+                self.running = False
+                break
             logger.info(f"Reconnecting in {backoff:.2f} seconds (exponential backoff)...")
             time.sleep(backoff)
             backoff = min(max_backoff, backoff * 2.0) + random.uniform(0, 0.5)

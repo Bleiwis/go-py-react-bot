@@ -4,33 +4,13 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
+	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
 	"github.com/lewisbernal/trading-bot/backend-go/exchange"
 )
-
-// TelemetryPayload holds the real-time data structure sent to the frontend.
-type TelemetryPayload struct {
-	Bids            [][2]float64           `json:"bids"` // [price, quantity]
-	Asks            [][2]float64           `json:"asks"` // [price, quantity]
-	TimestampNs     uint64                 `json:"timestampNs,omitempty"`
-	Symbol          string                 `json:"symbol"`
-	HasPosition     bool                   `json:"hasPosition"`
-	PositionSide    string                 `json:"positionSide"`
-	PositionEntry   float64                `json:"positionEntry"`
-	PositionQty     float64                `json:"positionQty"`
-	TPPrice         float64                `json:"tpPrice"`
-	PeakPrice       float64                `json:"peakPrice"`
-	Logs            []string               `json:"logs"`
-	IsSimulated     bool                   `json:"isSimulated"`
-	IsStopped       bool                   `json:"isStopped"`
-	RiskThreshold   float64                `json:"riskThreshold"`
-	Capital         float64                `json:"capital"`
-	BacktestDone    bool                   `json:"backtestDone,omitempty"`
-	BacktestSummary map[string]interface{} `json:"backtestSummary,omitempty"`
-	LastFill        *FillEventPayload      `json:"lastFill,omitempty"`
-}
 
 // FillEventPayload carries the latest executed fill for UI trade rendering.
 type FillEventPayload struct {
@@ -42,13 +22,36 @@ type FillEventPayload struct {
 	TimestampNs uint64  `json:"timestampNs"`
 }
 
-// ConfigUpdate holds the struct received from the UI to update parameters.
+// MultiTelemetryPayload is the WebSocket payload containing all bots' telemetry.
+type MultiTelemetryPayload struct {
+	Bots            map[string]*botmanager.BotTelemetry `json:"bots"`
+	IsSimulated     bool                                `json:"isSimulated"`
+	IsStopped       bool                                `json:"isStopped"`
+	Logs            []string                            `json:"logs"`
+	BybitLatencyMs  int64                               `json:"bybitLatencyMs"`
+	GrpcLatencyMs   int64                               `json:"grpcLatencyMs"`
+	GoCpu           float64                             `json:"goCpu"`
+	GoMem           float64                             `json:"goMem"`
+	PyCpu           float64                             `json:"pyCpu"`
+	PyMem           float64                             `json:"pyMem"`
+	BacktestDone    bool                                `json:"backtestDone,omitempty"`
+	BacktestSummary map[string]interface{}              `json:"backtestSummary,omitempty"`
+	LastFill        *FillEventPayload                   `json:"lastFill,omitempty"`
+}
+
+// ConfigUpdate holds the struct received from the UI to update global parameters.
 type ConfigUpdate struct {
-	IsSimulated   *bool    `json:"isSimulated,omitempty"`
-	IsStopped     *bool    `json:"isStopped,omitempty"`
-	RiskThreshold *float64 `json:"riskThreshold,omitempty"`
-	Symbol        *string  `json:"symbol,omitempty"`
-	Capital       *float64 `json:"capital,omitempty"`
+	IsSimulated *bool    `json:"isSimulated,omitempty"`
+	IsStopped   *bool    `json:"isStopped,omitempty"`
+}
+
+// BotConfigUpdate holds the struct received from the UI to update per-bot parameters.
+type BotConfigUpdate struct {
+	Capital         *float64 `json:"capital,omitempty"`
+	WallSensitivity *float64 `json:"wallSensitivity,omitempty"`
+	StdThreshold    *float64 `json:"stdThreshold,omitempty"`
+	RiskThreshold   *float64 `json:"riskThreshold,omitempty"`
+	IsActive        *bool    `json:"isActive,omitempty"`
 }
 
 // WebHub maintains the set of active clients and handles broadcasts.
@@ -59,18 +62,18 @@ type WebHub struct {
 	mu         sync.Mutex
 	upgrader   websocket.Upgrader
 
-	// Global Config References
-	isSimulated   bool
-	isStopped     bool
-	riskThreshold float64
-	symbol        string
-	capital       float64
+	// Global Config
+	isSimulated bool
+	isStopped   bool
 
 	// Bybit client for REST endpoints
 	BybitClient *exchange.BybitClient
 
-	// Callback for config adjustments
-	OnConfigChange func(isSimulated bool, isStopped bool, threshold float64, symbol string, capital float64)
+	// Callback for global config adjustments
+	OnGlobalConfigChange func(isSimulated bool, isStopped bool)
+
+	// Callback for per-bot config adjustments
+	OnBotConfigChange func(symbol string, config botmanager.BotConfig)
 
 	// Backtest summary propagated from Python client.
 	backtestDone    bool
@@ -90,12 +93,9 @@ func NewWebHub() *WebHub {
 				return true // Allow all origins for local dev
 			},
 		},
-		isSimulated:   true,
-		isStopped:     false,
-		riskThreshold: 2.5,
-		symbol:        "BTCUSDT",
-		capital:       100.0,
-		BybitClient:   nil,
+		isSimulated: true,
+		isStopped:   false,
+		BybitClient: nil,
 	}
 }
 
@@ -120,26 +120,30 @@ func (h *WebHub) Start() {
 	}()
 }
 
-// UpdateConfig applies configuration changes and triggers callback.
-func (h *WebHub) UpdateConfig(isSimulated, isStopped bool, threshold float64, symbol string, capital float64) {
+// UpdateGlobalConfig applies global configuration changes.
+func (h *WebHub) UpdateGlobalConfig(isSimulated, isStopped bool) {
 	h.mu.Lock()
 	h.isSimulated = isSimulated
 	h.isStopped = isStopped
-	h.riskThreshold = threshold
-	h.symbol = symbol
-	h.capital = capital
 	h.mu.Unlock()
 
-	if h.OnConfigChange != nil {
-		h.OnConfigChange(isSimulated, isStopped, threshold, symbol, capital)
+	if h.OnGlobalConfigChange != nil {
+		h.OnGlobalConfigChange(isSimulated, isStopped)
 	}
 }
 
-// GetRiskThreshold returns the current risk threshold in a thread-safe way.
-func (h *WebHub) GetRiskThreshold() float64 {
+// GetIsSimulated returns the current simulation mode.
+func (h *WebHub) GetIsSimulated() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.riskThreshold
+	return h.isSimulated
+}
+
+// GetIsStopped returns the current stopped state.
+func (h *WebHub) GetIsStopped() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.isStopped
 }
 
 // UpdateBacktestSummary stores backtest final metrics to include in subsequent broadcasts.
@@ -150,17 +154,14 @@ func (h *WebHub) UpdateBacktestSummary(summary map[string]interface{}) {
 	h.mu.Unlock()
 }
 
-// Broadcast sends telemetry payload to all connected clients.
-func (h *WebHub) Broadcast(payload *TelemetryPayload) {
+// BroadcastMulti sends multi-bot telemetry payload to all connected clients.
+func (h *WebHub) BroadcastMulti(payload *MultiTelemetryPayload) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// Fill config settings in the broadcast payload
+	// Fill global settings
 	payload.IsSimulated = h.isSimulated
 	payload.IsStopped = h.isStopped
-	payload.RiskThreshold = h.riskThreshold
-	payload.Capital = h.capital
-	payload.Symbol = h.symbol
 	payload.BacktestDone = h.backtestDone
 	payload.BacktestSummary = h.backtestSummary
 
@@ -190,7 +191,7 @@ func (h *WebHub) HandleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 // StartServer starts the HTTP REST and static file hosting.
-func StartServer(hub *WebHub, staticPath string) {
+func StartServer(hub *WebHub, botMgr *botmanager.BotManager, staticPath string) {
 	// Serve React compiled assets
 	fileServer := http.FileServer(http.Dir(staticPath))
 	http.Handle("/", fileServer)
@@ -198,7 +199,22 @@ func StartServer(hub *WebHub, staticPath string) {
 	// WebSocket Endpoint
 	http.HandleFunc("/ws", hub.HandleWS)
 
-	// Config Rest API
+	// --- Symbols API ---
+	http.HandleFunc("/api/symbols", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		symbols, err := fetchBybitSpotSymbols()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(symbols)
+	})
+
+	// --- Global Config API ---
 	http.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
@@ -215,9 +231,6 @@ func StartServer(hub *WebHub, staticPath string) {
 		hub.mu.Lock()
 		sim := hub.isSimulated
 		stop := hub.isStopped
-		thresh := hub.riskThreshold
-		sym := hub.symbol
-		capVal := hub.capital
 		hub.mu.Unlock()
 
 		if update.IsSimulated != nil {
@@ -226,44 +239,83 @@ func StartServer(hub *WebHub, staticPath string) {
 		if update.IsStopped != nil {
 			stop = *update.IsStopped
 		}
-		if update.RiskThreshold != nil {
-			thresh = *update.RiskThreshold
-		}
-		if update.Symbol != nil {
-			sym = *update.Symbol
-		}
-		if update.Capital != nil {
-			capVal = *update.Capital
-		}
 
-		hub.UpdateConfig(sim, stop, thresh, sym, capVal)
+		hub.UpdateGlobalConfig(sim, stop)
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
 
-	// Backtest summary endpoint (used by strategy-python test client at EOF).
+	// --- Bot CRUD API ---
+
+	// GET /api/bots — List all bots
+	// POST /api/bots — Add a new bot
+	http.HandleFunc("/api/bots", func(w http.ResponseWriter, r *http.Request) {
+		// Check if this is a sub-path request like /api/bots/BTCUSDT/...
+		subPath := strings.TrimPrefix(r.URL.Path, "/api/bots")
+		if subPath != "" && subPath != "/" {
+			handleBotSubRoutes(w, r, subPath, hub, botMgr)
+			return
+		}
+
+		switch r.Method {
+		case http.MethodGet:
+			summaries := botMgr.ListBots()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(summaries)
+
+		case http.MethodPost:
+			var req struct {
+				Symbol  string  `json:"symbol"`
+				Capital float64 `json:"capital"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "Bad Request", http.StatusBadRequest)
+				return
+			}
+			if req.Symbol == "" {
+				http.Error(w, "symbol is required", http.StatusBadRequest)
+				return
+			}
+			req.Symbol = strings.ToUpper(req.Symbol)
+
+			config := botmanager.DefaultBotConfig()
+			if req.Capital > 0 {
+				config.Capital = req.Capital
+			}
+
+			if err := botMgr.AddBot(req.Symbol, config); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			json.NewEncoder(w).Encode(map[string]string{"status": "created", "symbol": req.Symbol})
+
+		default:
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	// Backtest summary endpoint
 	http.HandleFunc("/api/backtest/summary", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
-
 		var summary map[string]interface{}
 		if err := json.NewDecoder(r.Body).Decode(&summary); err != nil {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-
 		hub.UpdateBacktestSummary(summary)
-		hub.Broadcast(&TelemetryPayload{})
-
+		hub.BroadcastMulti(&MultiTelemetryPayload{})
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
 	})
 
 	// --- LIVE TRADING ENDPOINTS ---
-	// These require BybitClient reference. Use global for now (refactor as needed).
 	bybitClient := hub.BybitClient
 
 	http.HandleFunc("/api/balance", func(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +355,7 @@ func StartServer(hub *WebHub, staticPath string) {
 			http.Error(w, "Bad Request", http.StatusBadRequest)
 			return
 		}
-		orderId, price, _, err := bybitClient.PlaceOrder(req.Side, req.Symbol, req.Price, req.Qty)
+		orderId, price, _, err := bybitClient.PlaceOrder(req.Side, req.Symbol, req.Price, req.Qty, "Limit")
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -318,5 +370,163 @@ func StartServer(hub *WebHub, staticPath string) {
 	log.Printf("Web Dashboard Server listening on http://localhost:8080...")
 	if err := http.ListenAndServe(":8080", nil); err != nil {
 		log.Fatalf("Web Server failed to start: %v", err)
+	}
+}
+
+// handleBotSubRoutes handles requests like /api/bots/BTCUSDT/config, /api/bots/BTCUSDT/toggle, DELETE /api/bots/BTCUSDT
+func handleBotSubRoutes(w http.ResponseWriter, r *http.Request, subPath string, hub *WebHub, botMgr *botmanager.BotManager) {
+	// subPath is like "/BTCUSDT" or "/BTCUSDT/config" or "/BTCUSDT/toggle"
+	parts := strings.Split(strings.TrimPrefix(subPath, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.Error(w, "symbol required", http.StatusBadRequest)
+		return
+	}
+
+	symbol := strings.ToUpper(parts[0])
+	action := ""
+	if len(parts) > 1 {
+		action = parts[1]
+	}
+
+	switch {
+	// DELETE /api/bots/BTCUSDT — Remove a bot
+	case r.Method == http.MethodDelete && action == "":
+		if err := botMgr.RemoveBot(symbol); err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "removed", "symbol": symbol})
+
+	// POST /api/bots/BTCUSDT/config — Update per-bot config
+	case r.Method == http.MethodPost && action == "config":
+		var update BotConfigUpdate
+		if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
+			http.Error(w, "Bad Request", http.StatusBadRequest)
+			return
+		}
+
+		currentConfig, exists := botMgr.GetBotConfig(symbol)
+		if !exists {
+			http.Error(w, "bot not found", http.StatusNotFound)
+			return
+		}
+
+		if update.Capital != nil {
+			currentConfig.Capital = *update.Capital
+		}
+		if update.WallSensitivity != nil {
+			currentConfig.WallSensitivity = *update.WallSensitivity
+		}
+		if update.StdThreshold != nil {
+			currentConfig.StdThreshold = *update.StdThreshold
+		}
+		if update.RiskThreshold != nil {
+			currentConfig.RiskThreshold = *update.RiskThreshold
+		}
+		if update.IsActive != nil {
+			currentConfig.IsActive = *update.IsActive
+		}
+
+		if err := botMgr.UpdateBotConfig(symbol, currentConfig); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		// Notify gRPC subscribers of config change
+		if hub.OnBotConfigChange != nil {
+			hub.OnBotConfigChange(symbol, currentConfig)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "updated", "symbol": symbol})
+
+	// POST /api/bots/BTCUSDT/toggle — Toggle trading on/off
+	case r.Method == http.MethodPost && action == "toggle":
+		currentConfig, exists := botMgr.GetBotConfig(symbol)
+		if !exists {
+			http.Error(w, "bot not found", http.StatusNotFound)
+			return
+		}
+		newActive := !currentConfig.IsActive
+		if err := botMgr.SetBotActive(symbol, newActive); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{"status": "toggled", "symbol": symbol, "isActive": newActive})
+
+	// POST /api/bots/BTCUSDT/stop — Emergency stop for this bot
+	case r.Method == http.MethodPost && action == "stop":
+		if err := botMgr.EmergencyStopBot(symbol); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]string{"status": "emergency_stopped", "symbol": symbol})
+
+	default:
+		http.Error(w, "Not Found", http.StatusNotFound)
+	}
+}
+
+var (
+	cachedSymbols []string
+	symbolsMu     sync.Mutex
+)
+
+func fetchBybitSpotSymbols() ([]string, error) {
+	symbolsMu.Lock()
+	defer symbolsMu.Unlock()
+
+	if len(cachedSymbols) > 0 {
+		return cachedSymbols, nil
+	}
+
+	client := &http.Client{
+		Timeout: 5 * http.DefaultClient.Timeout,
+	}
+	resp, err := client.Get("https://api.bybit.com/v5/market/instruments-info?category=spot")
+	if err != nil {
+		log.Printf("Warning: Failed to fetch symbols from Bybit, using fallbacks: %v", err)
+		return getFallbackSymbols(), nil
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		RetCode int `json:"retCode"`
+		Result  struct {
+			List []struct {
+				Symbol string `json:"symbol"`
+				Status string `json:"status"`
+			} `json:"list"`
+		} `json:"result"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		log.Printf("Warning: Failed to decode symbols from Bybit, using fallbacks: %v", err)
+		return getFallbackSymbols(), nil
+	}
+
+	var symbols []string
+	for _, item := range result.Result.List {
+		if item.Status == "Trading" {
+			symbols = append(symbols, item.Symbol)
+		}
+	}
+
+	if len(symbols) == 0 {
+		return getFallbackSymbols(), nil
+	}
+
+	cachedSymbols = symbols
+	return symbols, nil
+}
+
+func getFallbackSymbols() []string {
+	return []string{
+		"BTCUSDT", "ETHUSDT", "AVNTUSDT", "SOLUSDT", "XRPUSDT",
+		"ADAUSDT", "DOTUSDT", "DOGEUSDT", "SHIBUSDT", "LTCUSDT",
+		"NEARUSDT", "LINKUSDT", "UNIUSDT", "AVAXUSDT", "TRXUSDT",
 	}
 }

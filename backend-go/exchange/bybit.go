@@ -3,12 +3,24 @@ package exchange
 import (
 	"encoding/json"
 	"log"
+	"os"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/lewisbernal/trading-bot/backend-go/lob"
 )
+
+// Read depth from environment or default to 50
+func getOrderbookDepth() string {
+	depth := "50"
+	if envDepth := os.Getenv("ORDERBOOK_DEPTH"); envDepth != "" {
+		if envDepth == "1" || envDepth == "50" || envDepth == "200" || envDepth == "1000" {
+			depth = envDepth
+		}
+	}
+	return depth
+}
 
 // BybitMessage matches the schema of Bybit V5 public orderbook messages.
 type BybitMessage struct {
@@ -25,24 +37,31 @@ type BybitMessage struct {
 
 // BybitConnector manages the WebSocket connection to Bybit.
 type BybitConnector struct {
-	url    string
-	symbol string
-	book   *lob.OrderBook
-	conn   *websocket.Conn
-	mu     sync.RWMutex
+	url           string
+	symbol        string
+	book          *lob.OrderBook
+	conn          *websocket.Conn
+	mu            sync.RWMutex
+	lastLatencyMs int64
 }
 
 // NewBybitConnector creates a new Bybit WebSocket connector.
 func NewBybitConnector(symbol string, book *lob.OrderBook, useTestnet bool) *BybitConnector {
-	wsURL := "wss://stream.bybit.com/v5/public/linear"
+	wsURL := "wss://stream.bybit.com/v5/public/spot"
 	if useTestnet {
-		wsURL = "wss://stream-testnet.bybit.com/v5/public/linear"
+		wsURL = "wss://stream-testnet.bybit.com/v5/public/spot"
 	}
 	return &BybitConnector{
 		url:    wsURL,
 		symbol: symbol,
 		book:   book,
 	}
+}
+
+func (c *BybitConnector) GetLastLatencyMs() int64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.lastLatencyMs
 }
 
 // SetSymbol updates the trading symbol, resets the orderbook, and reconnects the WebSocket.
@@ -67,7 +86,8 @@ func (c *BybitConnector) Start() {
 		c.mu.RLock()
 		sym := c.symbol
 		c.mu.RUnlock()
-		topic := "orderbook.50." + sym
+		depth := getOrderbookDepth()
+		topic := "orderbook." + depth + "." + sym
 		log.Printf("Connecting to Bybit WebSocket at %s for %s...", c.url, sym)
 		conn, _, err := websocket.DefaultDialer.Dial(c.url, nil)
 		if err != nil {
@@ -112,11 +132,19 @@ func (c *BybitConnector) Start() {
 			c.mu.RLock()
 			currentSym := c.symbol
 			c.mu.RUnlock()
-			currentTopic := "orderbook.50." + currentSym
+			depth := getOrderbookDepth()
+			currentTopic := "orderbook." + depth + "." + currentSym
 
 			// Verify it's the subscription topic
 			if bybitMsg.Topic != currentTopic {
 				continue
+			}
+
+			if bybitMsg.Ts > 0 {
+				lat := time.Since(time.UnixMilli(bybitMsg.Ts)).Milliseconds()
+				c.mu.Lock()
+				c.lastLatencyMs = lat
+				c.mu.Unlock()
 			}
 
 			isSnapshot := bybitMsg.Type == "snapshot"

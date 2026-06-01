@@ -24,6 +24,8 @@ type TrailState struct {
 	Armed       bool
 	MaxGainPct  float64
 	RetraceHits int
+	Filled      bool
+	LastChecked time.Time
 }
 
 // TrailingManager handles active trailing state machines and Cancel/Replace loops.
@@ -38,6 +40,8 @@ type TrailingManager struct {
 	minNetGainPct float64
 	retraceTicks  int
 	OnStateChange func()
+	tpPct         float64
+	slPct         float64
 }
 
 // NewTrailingManager creates a new TrailingManager.
@@ -46,6 +50,8 @@ func NewTrailingManager(client *exchange.BybitClient, book *lob.OrderBook) *Trai
 	takerFeePct := readPositiveFloatEnv("TRAILING_TAKER_FEE_PCT", 0.10)
 	minNetGainPct := readPositiveFloatEnv("TRAILING_MIN_NET_PROFIT_PCT", 0.05)
 	retraceTicks := readPositiveIntEnv("TRAILING_RETRACE_CONFIRM_TICKS", 2)
+	tpPct := readPositiveFloatEnv("TRAILING_TP_PCT", 0.80)
+	slPct := readPositiveFloatEnv("TRAILING_SL_PCT", 0.80)
 
 	return &TrailingManager{
 		client:        client,
@@ -55,8 +61,11 @@ func NewTrailingManager(client *exchange.BybitClient, book *lob.OrderBook) *Trai
 		takerFeePct:   takerFeePct,
 		minNetGainPct: minNetGainPct,
 		retraceTicks:  retraceTicks,
+		tpPct:         tpPct,
+		slPct:         slPct,
 	}
 }
+
 
 func readPositiveFloatEnv(key string, fallback float64) float64 {
 	if raw := os.Getenv(key); raw != "" {
@@ -118,8 +127,6 @@ func (tm *TrailingManager) AddTrail(parentOrderId string, side string, entryPric
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
 
-	tpOrderId := "tp_" + parentOrderId
-
 	// Trailing stop starts on the adverse side and moves only as market moves in favor.
 	var initialTP float64
 	if side == "BUY" {
@@ -132,7 +139,7 @@ func (tm *TrailingManager) AddTrail(parentOrderId string, side string, entryPric
 		Symbol:      tm.book.Symbol,
 		Side:        side,
 		EntryPrice:  entryPrice,
-		TPOrderId:   tpOrderId,
+		TPOrderId:   "", // Will be placed once the parent order is confirmed filled
 		TPPrice:     initialTP,
 		PeakPrice:   entryPrice,
 		Qty:         qty,
@@ -140,6 +147,7 @@ func (tm *TrailingManager) AddTrail(parentOrderId string, side string, entryPric
 		Armed:       false,
 		MaxGainPct:  0,
 		RetraceHits: 0,
+		Filled:      tm.client.IsSimulated(),
 	}
 
 	tm.activeTrails[parentOrderId] = state
@@ -150,6 +158,7 @@ func (tm *TrailingManager) AddTrail(parentOrderId string, side string, entryPric
 		go tm.OnStateChange()
 	}
 }
+
 
 // runLoop monitors market prices and executes Cancel/Replace commands.
 func (tm *TrailingManager) runLoop() {
@@ -174,132 +183,157 @@ func (tm *TrailingManager) runLoop() {
 		midPrice := (currentBid + currentAsk) / 2.0
 
 		for parentId, trail := range tm.activeTrails {
-			requiredGross := tm.requiredGrossGainPct()
+			if !trail.Filled {
+				if time.Since(trail.LastChecked) < 2*time.Second {
+					continue
+				}
+				trail.LastChecked = time.Now()
 
-			if trail.Side == "BUY" {
-				if midPrice > trail.PeakPrice {
-					trail.PeakPrice = midPrice
-					newStop := midPrice - trail.Offset
-					if newStop > trail.TPPrice {
-						log.Printf("[STATE MACHINE] Long peak %.6f: moving trailing stop %s from %.6f to %.6f",
-							midPrice, trail.TPOrderId, trail.TPPrice, newStop)
-						err := tm.client.AmendOrder(trail.TPOrderId, trail.Symbol, newStop, trail.Qty)
-						if err != nil {
-							log.Printf("[STATE MACHINE] Cancel/Replace failed: %v", err)
-						} else {
-							trail.TPPrice = newStop
-							if tm.OnStateChange != nil {
-								go tm.OnStateChange()
-							}
-						}
+				// Query Bybit to check status of the parent order
+				status, err := tm.client.GetOrderStatus(trail.Symbol, parentId)
+				if err != nil {
+					log.Printf("[STATE MACHINE] Error checking status of parent order %s: %v", parentId, err)
+					continue
+				}
+				if status == "Filled" || status == "FILLED" {
+					trail.Filled = true
+					log.Printf("[STATE MACHINE] Parent order %s filled! Activating resting Limit TP & Stop Loss.", parentId)
+				} else if status == "Cancelled" || status == "Rejected" || status == "CANCELLED" || status == "REJECTED" {
+					log.Printf("[STATE MACHINE] Parent order %s was %s. Removing trail.", parentId, status)
+					delete(tm.activeTrails, parentId)
+					if tm.OnStateChange != nil {
+						go tm.OnStateChange()
 					}
-				}
-
-				maxGain := grossGainPct("BUY", trail.EntryPrice, trail.PeakPrice)
-				if maxGain > trail.MaxGainPct {
-					trail.MaxGainPct = maxGain
-				}
-				if !trail.Armed && trail.MaxGainPct >= requiredGross {
-					trail.Armed = true
-					log.Printf("[STATE MACHINE] Long trail armed for %s after max gain %.4f%% reached required %.4f%%",
-						parentId, trail.MaxGainPct, requiredGross)
-				}
-
-				if !trail.Armed {
-					trail.RetraceHits = 0
 					continue
-				}
-
-				if currentBid <= trail.TPPrice {
-					trail.RetraceHits++
 				} else {
-					trail.RetraceHits = 0
+					// Still resting, do not proceed to trailing FSM
 					continue
 				}
+			}
 
-				if trail.RetraceHits < tm.retraceTicks {
-					continue
+			// If filled but TP Limit Order hasn't been placed yet, place it now
+			if trail.TPOrderId == "" {
+				var tpPrice float64
+				var tpSide string
+				if trail.Side == "BUY" {
+					tpPrice = trail.EntryPrice * (1.0 + tm.tpPct/100.0)
+					tpSide = "SELL"
+				} else {
+					tpPrice = trail.EntryPrice * (1.0 - tm.tpPct/100.0)
+					tpSide = "BUY"
 				}
 
-				netGain := grossGainPct("BUY", trail.EntryPrice, currentBid) - tm.makerFeePct - tm.takerFeePct
-				if netGain <= tm.minNetGainPct {
-					log.Printf("[STATE MACHINE] Long retrace detected for %s but net gain %.4f%% <= min %.4f%%. Holding.",
-						parentId, netGain, tm.minNetGainPct)
-					trail.RetraceHits = 0
+				// Enforce precision
+				_, pricePrecision := tm.client.GetSymbolPrecisions(trail.Symbol)
+				tpPriceStr := strconv.FormatFloat(tpPrice, 'f', pricePrecision, 64)
+				tpPrice, _ = strconv.ParseFloat(tpPriceStr, 64)
+
+				log.Printf("[STATE MACHINE] Placing resting TP Limit %s order at %s for parent order %s (Qty: %.4f)",
+					tpSide, tpPriceStr, parentId, trail.Qty)
+
+				tpOrderId, placedPrice, _, err := tm.client.PlaceOrder(tpSide, trail.Symbol, tpPrice, trail.Qty, "Limit")
+				if err != nil {
+					log.Printf("[STATE MACHINE] Failed to place TP Limit order: %v", err)
 					continue
 				}
-
-				log.Printf("[STATE MACHINE] Long trailing exit %s @ %.6f | Gross=%.4f%% Net=%.4f%% (fees %.4f%%)",
-					parentId, currentBid, grossGainPct("BUY", trail.EntryPrice, currentBid), netGain, tm.makerFeePct+tm.takerFeePct)
-				delete(tm.activeTrails, parentId)
+				trail.TPOrderId = tpOrderId
+				trail.TPPrice = placedPrice
 				if tm.OnStateChange != nil {
 					go tm.OnStateChange()
 				}
-				continue
 			}
 
-			if midPrice < trail.PeakPrice {
-				trail.PeakPrice = midPrice
-				newStop := midPrice + trail.Offset
-				if newStop < trail.TPPrice {
-					log.Printf("[STATE MACHINE] Short peak %.6f: moving trailing stop %s from %.6f to %.6f",
-						midPrice, trail.TPOrderId, trail.TPPrice, newStop)
-					err := tm.client.AmendOrder(trail.TPOrderId, trail.Symbol, newStop, trail.Qty)
-					if err != nil {
-						log.Printf("[STATE MACHINE] Cancel/Replace failed: %v", err)
-					} else {
-						trail.TPPrice = newStop
+			// Monitor active position
+			if tm.client.IsSimulated() {
+				// Simulated Mode: Check if price crossed TP or SL
+				if trail.Side == "BUY" {
+					slPrice := trail.EntryPrice * (1.0 - tm.slPct/100.0)
+					if midPrice >= trail.TPPrice {
+						log.Printf("[STATE MACHINE] [SIMULATOR] Long Take Profit reached at mid %.6f (TP: %.6f). TP order %s filled!",
+							midPrice, trail.TPPrice, trail.TPOrderId)
+						delete(tm.activeTrails, parentId)
+						if tm.OnStateChange != nil {
+							go tm.OnStateChange()
+						}
+					} else if midPrice <= slPrice {
+						log.Printf("[STATE MACHINE] [SIMULATOR] Long Stop Loss reached at mid %.6f (SL: %.6f). Exiting at market.",
+							midPrice, slPrice)
+						delete(tm.activeTrails, parentId)
+						if tm.OnStateChange != nil {
+							go tm.OnStateChange()
+						}
+					}
+				} else {
+					slPrice := trail.EntryPrice * (1.0 + tm.slPct/100.0)
+					if midPrice <= trail.TPPrice {
+						log.Printf("[STATE MACHINE] [SIMULATOR] Short Take Profit reached at mid %.6f (TP: %.6f). TP order %s filled!",
+							midPrice, trail.TPPrice, trail.TPOrderId)
+						delete(tm.activeTrails, parentId)
+						if tm.OnStateChange != nil {
+							go tm.OnStateChange()
+						}
+					} else if midPrice >= slPrice {
+						log.Printf("[STATE MACHINE] [SIMULATOR] Short Stop Loss reached at mid %.6f (SL: %.6f). Exiting at market.",
+							midPrice, slPrice)
+						delete(tm.activeTrails, parentId)
+						if tm.OnStateChange != nil {
+							go tm.OnStateChange()
+						}
+					}
+				}
+			} else {
+				// Live Mode: TP order is resting on exchange. Monitor Stop Loss!
+				if trail.Side == "BUY" {
+					slPrice := trail.EntryPrice * (1.0 - tm.slPct/100.0)
+					if currentBid <= slPrice {
+						log.Printf("[STATE MACHINE] 🚨 Long Stop Loss triggered! Current Bid: %.6f <= SL Price: %.6f. Canceling TP %s and exiting.",
+							currentBid, slPrice, trail.TPOrderId)
+						
+						// Cancel TP order
+						if cancelErr := tm.client.CancelOrder(trail.Symbol, trail.TPOrderId); cancelErr != nil {
+							log.Printf("[STATE MACHINE] Error canceling TP order %s: %v", trail.TPOrderId, cancelErr)
+						}
+						
+						// Market Sell Exit
+						_, exitErr := tm.client.PlaceEmergencyStopMarket(trail.Symbol, "SELL", trail.Qty)
+						if exitErr != nil {
+							log.Printf("[STATE MACHINE] Stop Loss market order failed: %v", exitErr)
+						}
+						
+						delete(tm.activeTrails, parentId)
+						if tm.OnStateChange != nil {
+							go tm.OnStateChange()
+						}
+					}
+				} else {
+					slPrice := trail.EntryPrice * (1.0 + tm.slPct/100.0)
+					if currentAsk >= slPrice {
+						log.Printf("[STATE MACHINE] 🚨 Short Stop Loss triggered! Current Ask: %.6f >= SL Price: %.6f. Canceling TP %s and exiting.",
+							currentAsk, slPrice, trail.TPOrderId)
+						
+						// Cancel TP order
+						if cancelErr := tm.client.CancelOrder(trail.Symbol, trail.TPOrderId); cancelErr != nil {
+							log.Printf("[STATE MACHINE] Error canceling TP order %s: %v", trail.TPOrderId, cancelErr)
+						}
+						
+						// Market Buy Exit
+						_, exitErr := tm.client.PlaceEmergencyStopMarket(trail.Symbol, "BUY", trail.Qty)
+						if exitErr != nil {
+							log.Printf("[STATE MACHINE] Stop Loss market order failed: %v", exitErr)
+						}
+						
+						delete(tm.activeTrails, parentId)
 						if tm.OnStateChange != nil {
 							go tm.OnStateChange()
 						}
 					}
 				}
 			}
-
-			maxGain := grossGainPct("SELL", trail.EntryPrice, trail.PeakPrice)
-			if maxGain > trail.MaxGainPct {
-				trail.MaxGainPct = maxGain
-			}
-			if !trail.Armed && trail.MaxGainPct >= requiredGross {
-				trail.Armed = true
-				log.Printf("[STATE MACHINE] Short trail armed for %s after max gain %.4f%% reached required %.4f%%",
-					parentId, trail.MaxGainPct, requiredGross)
-			}
-
-			if !trail.Armed {
-				trail.RetraceHits = 0
-				continue
-			}
-
-			if currentAsk >= trail.TPPrice {
-				trail.RetraceHits++
-			} else {
-				trail.RetraceHits = 0
-				continue
-			}
-
-			if trail.RetraceHits < tm.retraceTicks {
-				continue
-			}
-
-			netGain := grossGainPct("SELL", trail.EntryPrice, currentAsk) - tm.makerFeePct - tm.takerFeePct
-			if netGain <= tm.minNetGainPct {
-				log.Printf("[STATE MACHINE] Short retrace detected for %s but net gain %.4f%% <= min %.4f%%. Holding.",
-					parentId, netGain, tm.minNetGainPct)
-				trail.RetraceHits = 0
-				continue
-			}
-
-			log.Printf("[STATE MACHINE] Short trailing exit %s @ %.6f | Gross=%.4f%% Net=%.4f%% (fees %.4f%%)",
-				parentId, currentAsk, grossGainPct("SELL", trail.EntryPrice, currentAsk), netGain, tm.makerFeePct+tm.takerFeePct)
-			delete(tm.activeTrails, parentId)
-			if tm.OnStateChange != nil {
-				go tm.OnStateChange()
-			}
 		}
 		tm.mu.Unlock()
 	}
 }
+
 
 // ClearTrailsForSymbol cancels all trailing states for a symbol and returns the cleared states.
 func (tm *TrailingManager) ClearTrailsForSymbol(symbol string) []*TrailState {
@@ -342,4 +376,59 @@ func (tm *TrailingManager) GetActiveTrailsMap() map[string]TrailState {
 		m[k] = *v
 	}
 	return m
+}
+
+// UpdateTrailStatus receives WebSocket updates for resting limit orders.
+func (tm *TrailingManager) UpdateTrailStatus(orderId string, status string) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+
+	var foundTrail *TrailState
+	var foundParentId string
+	for parentId, trail := range tm.activeTrails {
+		if parentId == orderId || trail.TPOrderId == orderId {
+			foundTrail = trail
+			foundParentId = parentId
+			break
+		}
+	}
+
+	if foundTrail == nil {
+		return
+	}
+
+	// Case 1: WebSocket update is for the resting TP limit order
+	if foundTrail.TPOrderId == orderId {
+		if status == "Filled" || status == "FILLED" {
+			log.Printf("[WS PRIVATE] TP Limit order %s filled! Target Profit achieved. Clearing trail.", orderId)
+			delete(tm.activeTrails, foundParentId)
+			if tm.OnStateChange != nil {
+				go tm.OnStateChange()
+			}
+		} else if status == "Cancelled" || status == "Rejected" || status == "CANCELLED" || status == "REJECTED" {
+			log.Printf("[WS PRIVATE] TP Limit order %s was %s. Removing trail.", orderId, status)
+			delete(tm.activeTrails, foundParentId)
+			if tm.OnStateChange != nil {
+				go tm.OnStateChange()
+			}
+		}
+		return
+	}
+
+	// Case 2: WebSocket update is for the parent (entry) order
+	if status == "Filled" || status == "FILLED" {
+		if !foundTrail.Filled {
+			foundTrail.Filled = true
+			log.Printf("[WS PRIVATE] Parent order %s filled! Activating resting Limit TP & Stop Loss.", orderId)
+			if tm.OnStateChange != nil {
+				go tm.OnStateChange()
+			}
+		}
+	} else if status == "Cancelled" || status == "Rejected" || status == "CANCELLED" || status == "REJECTED" {
+		log.Printf("[WS PRIVATE] Parent order %s was %s. Removing trail.", orderId, status)
+		delete(tm.activeTrails, foundParentId)
+		if tm.OnStateChange != nil {
+			go tm.OnStateChange()
+		}
+	}
 }

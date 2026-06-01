@@ -10,7 +10,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +21,7 @@ import (
 
 // GetSpotBalance consulta el saldo spot disponible en Bybit (solo USDT y símbolo base)
 func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
-	if c.isSimulated || c.apiKey == "" || c.apiKey == "8XGF7VQ5haGqDrcgU4" {
+	if c.isSimulated || c.apiKey == "" {
 		return map[string]float64{
 			"USDT": 10000.0,
 			"BTC":  0.15,
@@ -91,28 +93,226 @@ func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
 }
 
 // BybitClient manages private order placement and updates.
+type symbolPrecision struct {
+	QtyPrecision   int
+	PricePrecision int
+}
+
 type BybitClient struct {
-	apiKey      string
-	apiSecret   string
-	baseURL     string
-	book        *lob.OrderBook
-	isSimulated bool
-	isStopped   bool
-	capital     float64 // dynamic USDT capital target
-	mu          sync.RWMutex
+	apiKey        string
+	apiSecret     string
+	baseURL       string
+	book          *lob.OrderBook
+	books         map[string]*lob.OrderBook
+	precisions    map[string]symbolPrecision
+	isSimulated   bool
+	isStopped     bool
+	capital       float64 // dynamic USDT capital target
+	privateWS     *BybitPrivateWS
+	OnOrderUpdate func(orderId string, status string, symbol string)
+	mu            sync.RWMutex
 }
 
 // NewBybitClient initializes the Bybit Client.
 func NewBybitClient(apiKey, apiSecret string, book *lob.OrderBook, isSimulated bool) *BybitClient {
-	// Use testnet URL as default for safety if not specified
-	return &BybitClient{
+	baseURL := os.Getenv("BYBIT_BASE_URL")
+	if baseURL == "" {
+		baseURL = "https://api-testnet.bybit.com"
+	}
+	books := make(map[string]*lob.OrderBook)
+	if book != nil {
+		books[book.Symbol] = book
+	}
+	precisions := make(map[string]symbolPrecision)
+	client := &BybitClient{
 		apiKey:      apiKey,
 		apiSecret:   apiSecret,
-		baseURL:     "https://api-testnet.bybit.com",
+		baseURL:     baseURL,
 		book:        book,
+		books:       books,
+		precisions:  precisions,
 		isSimulated: isSimulated,
 		capital:     100.0, // default USDT capital size
 	}
+
+	if !isSimulated && apiKey != "" && apiSecret != "" {
+		client.privateWS = NewBybitPrivateWS(apiKey, apiSecret, baseURL, func(orderId string, status string, symbol string) {
+			client.mu.RLock()
+			cb := client.OnOrderUpdate
+			client.mu.RUnlock()
+			if cb != nil {
+				cb(orderId, status, symbol)
+			}
+		})
+		client.privateWS.Start()
+	}
+	return client
+}
+
+// RegisterBook registers an order book for a specific symbol.
+func (c *BybitClient) RegisterBook(symbol string, book *lob.OrderBook) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.books == nil {
+		c.books = make(map[string]*lob.OrderBook)
+	}
+	c.books[symbol] = book
+}
+
+// getBook returns the registered order book for a symbol or falls back to the legacy book.
+func (c *BybitClient) getBook(symbol string) *lob.OrderBook {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.books != nil {
+		if book, exists := c.books[symbol]; exists {
+			return book
+		}
+	}
+	return c.book
+}
+
+// FetchSymbolPrecision queries Bybit's API to dynamically resolve precision limits.
+func (c *BybitClient) FetchSymbolPrecision(symbol string) {
+	c.mu.Lock()
+	if c.precisions == nil {
+		c.precisions = make(map[string]symbolPrecision)
+	}
+	if _, exists := c.precisions[symbol]; exists {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
+	url := c.baseURL + "/v5/market/instruments-info?category=spot&symbol=" + symbol
+	// Fallback to live API if testnet/mock is used to make sure we always get correct precisions
+	if c.isSimulated || strings.Contains(c.baseURL, "localhost") || strings.Contains(c.baseURL, "127.0.0.1") || strings.Contains(c.baseURL, "api-testnet.bybit.com") || strings.Contains(c.baseURL, "api-demo.bybit.com") {
+		url = "https://api.bybit.com/v5/market/instruments-info?category=spot&symbol=" + symbol
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		log.Printf("Warning: Failed to fetch precision for %s: %v", symbol, err)
+		return
+	}
+	defer resp.Body.Close()
+
+	var result struct {
+		RetCode int `json:"retCode"`
+		Result  struct {
+			List []struct {
+				LotSizeFilter struct {
+					BasePrecision string `json:"basePrecision"`
+				} `json:"lotSizeFilter"`
+				PriceFilter struct {
+					TickSize string `json:"tickSize"`
+				} `json:"priceFilter"`
+			} `json:"list"`
+		} `json:"result"`
+	}
+
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		log.Printf("Warning: Failed to decode precision for %s: %v", symbol, err)
+		return
+	}
+
+	if len(result.Result.List) > 0 {
+		item := result.Result.List[0]
+		qtyP := parsePrecision(item.LotSizeFilter.BasePrecision)
+		priceP := parsePrecision(item.PriceFilter.TickSize)
+
+		c.mu.Lock()
+		c.precisions[symbol] = symbolPrecision{
+			QtyPrecision:   qtyP,
+			PricePrecision: priceP,
+		}
+		c.mu.Unlock()
+		log.Printf("🎯 Dynamically resolved precisions for %s from Bybit: Qty=%d, Price=%d", symbol, qtyP, priceP)
+	}
+}
+
+func parsePrecision(s string) int {
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return 0
+	}
+	return len(parts[1])
+}
+
+// GetSymbolPrecisions returns cached dynamic precisions or defaults to legacy.
+func (c *BybitClient) GetSymbolPrecisions(symbol string) (int, int) {
+	c.mu.RLock()
+	if c.precisions != nil {
+		if p, exists := c.precisions[symbol]; exists {
+			c.mu.RUnlock()
+			return p.QtyPrecision, p.PricePrecision
+		}
+	}
+	c.mu.RUnlock()
+
+	if symbol == "BTCUSDT" {
+		return 5, 2
+	}
+	if symbol == "AVNTUSDT" {
+		return 1, 4
+	}
+	return 4, 2
+}
+
+// GetOrderStatus queries the status of an order on Bybit.
+func (c *BybitClient) GetOrderStatus(symbol string, orderId string) (string, error) {
+	if c.isSimulated {
+		return "Filled", nil // In simulation/dry-run, assume filled immediately
+	}
+
+	endpoint := "/v5/order/realtime"
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	recvWindow := "5000"
+
+	queryString := fmt.Sprintf("category=spot&symbol=%s&orderId=%s", symbol, orderId)
+	signature := c.GenerateSignature(timestamp, recvWindow, queryString)
+
+	req, _ := http.NewRequest("GET", c.baseURL+endpoint+"?"+queryString, nil)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
+	req.Header.Set("X-BAPI-SIGN", signature)
+	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
+	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var respJSON map[string]interface{}
+	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
+		return "", err
+	}
+
+	retCode, _ := respJSON["retCode"].(float64)
+	if retCode != 0 {
+		return "", fmt.Errorf("Bybit API error %d: %s", int(retCode), respJSON["retMsg"])
+	}
+
+	result, ok := respJSON["result"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("failed to parse order status response")
+	}
+	list, ok := result["list"].([]interface{})
+	if !ok || len(list) == 0 {
+		return "", fmt.Errorf("order not found")
+	}
+
+	orderData, ok := list[0].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("invalid order data structure")
+	}
+
+	status, _ := orderData["orderStatus"].(string)
+	return status, nil
 }
 
 // SetBaseURL overrides the API base URL (e.g. to point at a local Mock Exchange).
@@ -143,36 +343,67 @@ func (c *BybitClient) GenerateSignature(timestamp, recvWindow, payload string) s
 }
 
 // PlaceOrder sends a signed order creation request to Bybit (or runs simulated fill).
-func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty float64) (string, float64, float64, error) {
+func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty float64, orderType string) (string, float64, float64, error) {
 	if c.isStopped {
 		return "", 0.0, 0.0, fmt.Errorf("order execution blocked: bot is stopped (Emergency Stop Active)")
 	}
 
-	// Strict Maker filter: Check if order crosses the spread
-	adjustedPrice, isModified, err := c.enforceMakerFilter(side, price)
-	if err != nil {
-		return "", 0.0, 0.0, fmt.Errorf("Maker Filter rejection: %v", err)
-	}
-	if isModified {
-		log.Printf("⚠️ Maker Filter modified order price from %.2f to %.2f", price, adjustedPrice)
-	}
+	qtyPrecision, pricePrecision := c.GetSymbolPrecisions(symbol)
+	adjustedPrice := price
 
-	// Overwrite size dynamically if USDT capital target is specified
-	c.mu.RLock()
-	capUSDT := c.capital
-	c.mu.RUnlock()
-	if capUSDT > 0 && adjustedPrice > 0 {
-		qty = capUSDT / adjustedPrice
-		qtyStr := strconv.FormatFloat(qty, 'f', 4, 64)
-		qty, _ = strconv.ParseFloat(qtyStr, 64)
-		log.Printf("🤖 Overriding order size to %.4f based on USDT Capital = %.2f @ price = %.4f", qty, capUSDT, adjustedPrice)
+	if orderType == "Limit" || orderType == "LIMIT" || orderType == "" {
+		// Strict Maker filter: Check if order crosses the spread
+		var isModified bool
+		var err error
+		adjustedPrice, isModified, err = c.enforceMakerFilter(symbol, side, price)
+		if err != nil {
+			return "", 0.0, 0.0, fmt.Errorf("Maker Filter rejection: %v", err)
+		}
+		if isModified {
+			log.Printf("⚠️ Maker Filter modified order price from %.4f to %.4f", price, adjustedPrice)
+		}
+
+		// Overwrite size dynamically if USDT capital target is specified
+		c.mu.RLock()
+		capUSDT := c.capital
+		c.mu.RUnlock()
+		if capUSDT > 0 && adjustedPrice > 0 {
+			qty = capUSDT / adjustedPrice
+			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
+			qty, _ = strconv.ParseFloat(qtyStr, 64)
+			log.Printf("🤖 Overriding order size to %s based on USDT Capital = %.2f @ price = %s", qtyStr, capUSDT, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64))
+		}
+	} else {
+		// For Market orders, estimate fill price from orderbook for telemetry/trailing stop
+		book := c.getBook(symbol)
+		if book != nil {
+			bids, asks := book.GetSnapshot(1)
+			if len(bids) > 0 && len(asks) > 0 {
+				if side == "BUY" || side == "Buy" {
+					adjustedPrice = asks[0].Price
+				} else {
+					adjustedPrice = bids[0].Price
+				}
+			}
+		}
+
+		// Overwrite size dynamically if USDT capital target is specified
+		c.mu.RLock()
+		capUSDT := c.capital
+		c.mu.RUnlock()
+		if capUSDT > 0 && adjustedPrice > 0 {
+			qty = capUSDT / adjustedPrice
+			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
+			qty, _ = strconv.ParseFloat(qtyStr, 64)
+			log.Printf("🤖 Overriding order size to %s based on USDT Capital = %.2f @ market price = %s", qtyStr, capUSDT, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64))
+		}
 	}
 
 	orderId := fmt.Sprintf("ord_%d", time.Now().UnixNano())
 
 	if c.isSimulated {
-		log.Printf("[SIMULATOR] Placed PostOnly LIMIT %s %s order @ %.2f (Qty: %.4f) [ID: %s]",
-			side, symbol, adjustedPrice, qty, orderId)
+		log.Printf("[SIMULATOR] Placed %s %s %s order @ %s (Qty: %s) [ID: %s]",
+			orderType, side, symbol, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64), strconv.FormatFloat(qty, 'f', qtyPrecision, 64), orderId)
 		return orderId, adjustedPrice, qty, nil
 	}
 
@@ -181,15 +412,28 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	recvWindow := "5000"
 
-	// Request structure for Bybit V5 limit order creation
-	reqBody := map[string]interface{}{
-		"category":    "linear",
-		"symbol":      symbol,
-		"side":        side,
-		"orderType":   "Limit",
-		"qty":         strconv.FormatFloat(qty, 'f', 4, 64),
-		"price":       strconv.FormatFloat(adjustedPrice, 'f', 2, 64),
-		"timeInForce": "PostOnly", // strict maker
+	var reqBody map[string]interface{}
+	if orderType == "Market" || orderType == "MARKET" {
+		reqBody = map[string]interface{}{
+			"category":  "spot",
+			"symbol":    symbol,
+			"side":      side,
+			"orderType": "Market",
+			"qty":       strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+		}
+		if side == "BUY" || side == "Buy" {
+			reqBody["marketUnit"] = "baseCoin"
+		}
+	} else {
+		reqBody = map[string]interface{}{
+			"category":    "spot",
+			"symbol":      symbol,
+			"side":        side,
+			"orderType":   "Limit",
+			"qty":         strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+			"price":       strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64),
+			"timeInForce": "PostOnly", // strict maker
+		}
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -230,8 +474,13 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 }
 
 // enforceMakerFilter ensures limit orders do not cross the spread.
-func (c *BybitClient) enforceMakerFilter(side string, price float64) (float64, bool, error) {
-	bids, asks := c.book.GetSnapshot(1)
+func (c *BybitClient) enforceMakerFilter(symbol string, side string, price float64) (float64, bool, error) {
+	book := c.getBook(symbol)
+	if book == nil {
+		// No book available, cannot validate. Fall back to requested price.
+		return price, false, nil
+	}
+	bids, asks := book.GetSnapshot(1)
 	if len(bids) == 0 || len(asks) == 0 {
 		// Book is empty, cannot validate. Fall back to requested price.
 		return price, false, nil
@@ -269,12 +518,13 @@ func (c *BybitClient) AmendOrder(orderId string, symbol string, newPrice float64
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	recvWindow := "5000"
 
+	qtyPrecision, pricePrecision := c.GetSymbolPrecisions(symbol)
 	reqBody := map[string]interface{}{
-		"category": "linear",
+		"category": "spot",
 		"symbol":   symbol,
 		"orderId":  orderId,
-		"price":    strconv.FormatFloat(newPrice, 'f', 2, 64),
-		"qty":      strconv.FormatFloat(qty, 'f', 4, 64),
+		"price":    strconv.FormatFloat(newPrice, 'f', pricePrecision, 64),
+		"qty":      strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -320,7 +570,7 @@ func (c *BybitClient) CancelAllOrders(symbol string) error {
 	recvWindow := "5000"
 
 	reqBody := map[string]interface{}{
-		"category": "linear",
+		"category": "spot",
 		"symbol":   symbol,
 	}
 
@@ -355,6 +605,55 @@ func (c *BybitClient) CancelAllOrders(symbol string) error {
 	return nil
 }
 
+// CancelOrder cancels a single active order by ID.
+func (c *BybitClient) CancelOrder(symbol string, orderId string) error {
+	if c.isSimulated {
+		log.Printf("[SIMULATOR] Cancelled order %s for %s", orderId, symbol)
+		return nil
+	}
+
+	endpoint := "/v5/order/cancel"
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	recvWindow := "5000"
+
+	reqBody := map[string]interface{}{
+		"category": "spot",
+		"symbol":   symbol,
+		"orderId":  orderId,
+	}
+
+	bodyBytes, _ := json.Marshal(reqBody)
+	signature := c.GenerateSignature(timestamp, recvWindow, string(bodyBytes))
+
+	req, _ := http.NewRequest("POST", c.baseURL+endpoint, bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
+	req.Header.Set("X-BAPI-SIGN", signature)
+	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
+	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var respJSON map[string]interface{}
+	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
+		return err
+	}
+
+	retCode, _ := respJSON["retCode"].(float64)
+	if retCode != 0 {
+		return fmt.Errorf("Bybit API error %d: %s", int(retCode), respJSON["retMsg"])
+	}
+
+	return nil
+}
+
+
 // PlaceEmergencyStopMarket sends a signed reduceOnly market order to close a position immediately.
 func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty float64) (string, error) {
 	orderId := fmt.Sprintf("emerg_mkt_%d", time.Now().UnixNano())
@@ -369,13 +668,13 @@ func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty f
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
 	recvWindow := "5000"
 
+	qtyPrecision, _ := c.GetSymbolPrecisions(symbol)
 	reqBody := map[string]interface{}{
-		"category":   "linear",
-		"symbol":     symbol,
-		"side":       side,
-		"orderType":  "Market",
-		"qty":        strconv.FormatFloat(qty, 'f', 4, 64),
-		"reduceOnly": true,
+		"category":  "spot",
+		"symbol":    symbol,
+		"side":      side,
+		"orderType": "Market",
+		"qty":       strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -419,6 +718,22 @@ func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty f
 func (c *BybitClient) SetSimulated(sim bool) {
 	c.mu.Lock()
 	c.isSimulated = sim
+	if sim {
+		if c.privateWS != nil {
+			c.privateWS.Stop()
+			c.privateWS = nil
+		}
+	} else if c.privateWS == nil && c.apiKey != "" && c.apiSecret != "" {
+		c.privateWS = NewBybitPrivateWS(c.apiKey, c.apiSecret, c.baseURL, func(orderId string, status string, symbol string) {
+			c.mu.RLock()
+			cb := c.OnOrderUpdate
+			c.mu.RUnlock()
+			if cb != nil {
+				cb(orderId, status, symbol)
+			}
+		})
+		c.privateWS.Start()
+	}
 	c.mu.Unlock()
 }
 
@@ -442,3 +757,5 @@ func (c *BybitClient) IsStopped() bool {
 	defer c.mu.RUnlock()
 	return c.isStopped
 }
+
+

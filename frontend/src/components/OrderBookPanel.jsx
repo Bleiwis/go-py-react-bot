@@ -2,7 +2,11 @@ import { useMemo, useState } from 'react';
 import { useBotStore } from '../store/useBotStore';
 
 function OrderBookPanel() {
-  const { bids, asks, symbol } = useBotStore();
+  const selectedSymbol = useBotStore((s) => s.selectedSymbol);
+  const bot = useBotStore((s) => s.bots[s.selectedSymbol]);
+  const bids = bot?.bids || [];
+  const asks = bot?.asks || [];
+  const symbol = selectedSymbol || '';
   const [depth, setDepth] = useState(15);
 
   const formattedAsks = useMemo(() => {

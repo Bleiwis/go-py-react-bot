@@ -9,27 +9,63 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
 	"github.com/lewisbernal/trading-bot/backend-go/exchange"
-	"github.com/lewisbernal/trading-bot/backend-go/execution"
 	pb "github.com/lewisbernal/trading-bot/backend-go/grpc/trading"
-	"github.com/lewisbernal/trading-bot/backend-go/lob"
 )
 
 // Server implements the TradingService protobuf service.
 type Server struct {
 	pb.UnimplementedTradingServiceServer
-	book        *lob.OrderBook
-	client      *exchange.BybitClient
-	trailingMgr *execution.TrailingManager
+	botMgr            *botmanager.BotManager
+	client            *exchange.BybitClient
+	subscribers       map[chan *configUpdate]bool
+	subscribersMu     sync.Mutex
+	lastGrpcLatencyMs int64
+	latencyMu         sync.RWMutex
 }
 
-// NewServer creates a new instance of the gRPC Server, referencing the memory order book and execution layers.
-func NewServer(book *lob.OrderBook, client *exchange.BybitClient, trailingMgr *execution.TrailingManager) *Server {
+// configUpdate wraps a config event with the target symbol.
+type configUpdate struct {
+	Symbol string
+	Event  *pb.ConfigEvent
+}
+
+// NewServer creates a new instance of the gRPC Server.
+func NewServer(botMgr *botmanager.BotManager, client *exchange.BybitClient) *Server {
 	return &Server{
-		book:        book,
+		botMgr:      botMgr,
 		client:      client,
-		trailingMgr: trailingMgr,
+		subscribers: make(map[chan *configUpdate]bool),
 	}
+}
+
+// PushConfigUpdate pushes a new dynamic configuration event to all active streaming subscribers for a specific symbol.
+func (s *Server) PushConfigUpdate(symbol string, wallSensitivity, stdThreshold float64) {
+	event := &pb.ConfigEvent{
+		WallSensitivity: wallSensitivity,
+		StdThreshold:    stdThreshold,
+		TimestampNs:     uint64(time.Now().UnixNano()),
+	}
+	update := &configUpdate{
+		Symbol: symbol,
+		Event:  event,
+	}
+	s.subscribersMu.Lock()
+	defer s.subscribersMu.Unlock()
+	for ch := range s.subscribers {
+		select {
+		case ch <- update:
+		default: // non-blocking push
+		}
+	}
+}
+
+// GetLastGrpcLatencyMs returns the latest measured Go-Python gRPC latency in milliseconds.
+func (s *Server) GetLastGrpcLatencyMs() int64 {
+	s.latencyMu.RLock()
+	defer s.latencyMu.RUnlock()
+	return s.lastGrpcLatencyMs
 }
 
 func mapDeltaToMarketEvent(delta *pb.OrderBookDelta) *pb.MarketEvent {
@@ -40,10 +76,22 @@ func mapDeltaToMarketEvent(delta *pb.OrderBookDelta) *pb.MarketEvent {
 
 // StreamMarketData streams high-throughput real-time Limit Order Book snapshots to the Python client.
 func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServer) error {
-	subscribeSymbol := s.book.Symbol
+	// Default symbol — will be updated by client's first request
+	var subscribeSymbol string
 	var subscribeMu sync.RWMutex
 
 	recvErrCh := make(chan error, 1)
+
+	// Register subscriber for dynamic config updates
+	configCh := make(chan *configUpdate, 10)
+	s.subscribersMu.Lock()
+	s.subscribers[configCh] = true
+	s.subscribersMu.Unlock()
+	defer func() {
+		s.subscribersMu.Lock()
+		delete(s.subscribers, configCh)
+		s.subscribersMu.Unlock()
+	}()
 
 	// Drain client-side stream messages without blocking market event emission.
 	go func() {
@@ -56,6 +104,13 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 				}
 				recvErrCh <- err
 				return
+			}
+
+			if req.TimestampNs != 0 {
+				lat := time.Since(time.Unix(0, int64(req.TimestampNs))).Milliseconds()
+				s.latencyMu.Lock()
+				s.lastGrpcLatencyMs = lat
+				s.latencyMu.Unlock()
 			}
 
 			if req.Symbol != "" {
@@ -85,10 +140,44 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 			}
 			log.Printf("Client closed request side of live LOB stream")
 			recvErrCh = nil
+		case cfg := <-configCh:
+			// Only forward config updates for the symbol this client is subscribed to
+			subscribeMu.RLock()
+			targetSym := subscribeSymbol
+			subscribeMu.RUnlock()
+			if cfg.Symbol != targetSym {
+				continue
+			}
+			event := &pb.MarketEvent{
+				Event: &pb.MarketEvent_Config{Config: cfg.Event},
+			}
+			if err := stream.Send(event); err != nil {
+				log.Printf("Error sending config to Python: %v", err)
+				return err
+			}
 		case <-ticker.C:
-			seq++
+			subscribeMu.RLock()
+			targetSymbol := subscribeSymbol
+			subscribeMu.RUnlock()
 
-			bids, asks := s.book.GetSnapshot(50) // Top 50 levels for strategy analysis
+			if targetSymbol == "" {
+				continue
+			}
+
+			// Look up the correct bot's order book
+			bot := s.botMgr.GetBot(targetSymbol)
+			if bot == nil {
+				continue
+			}
+
+			seq++
+			depthVal := 50
+			if envDepth := os.Getenv("ORDERBOOK_DEPTH"); envDepth != "" {
+				if parsed, err := strconv.Atoi(envDepth); err == nil && parsed > 0 {
+					depthVal = parsed
+				}
+			}
+			bids, asks := bot.Book.GetSnapshot(depthVal) // Dynamic levels for strategy analysis
 
 			// Wait until WebSocket ingests data from exchange
 			if len(bids) == 0 || len(asks) == 0 {
@@ -96,18 +185,11 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 			}
 
 			delta := &pb.OrderBookDelta{
-				Symbol:         s.book.Symbol,
+				Symbol:         targetSymbol,
 				TimestampNs:    uint64(time.Now().UnixNano()),
 				Bids:           bids,
 				Asks:           asks,
 				SequenceNumber: seq,
-			}
-
-			subscribeMu.RLock()
-			targetSymbol := subscribeSymbol
-			subscribeMu.RUnlock()
-			if targetSymbol != "" {
-				delta.Symbol = targetSymbol
 			}
 
 			event := mapDeltaToMarketEvent(delta)
@@ -118,8 +200,8 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 			}
 
 			if seq%500 == 0 {
-				log.Printf("Dispatched %d live LOB updates. Best Bid=%.2f, Best Ask=%.2f",
-					seq, bids[0].Price, asks[0].Price)
+				log.Printf("Dispatched %d live LOB updates for %s. Best Bid=%.2f, Best Ask=%.2f",
+					seq, targetSymbol, bids[0].Price, asks[0].Price)
 			}
 		}
 	}
@@ -130,27 +212,10 @@ func (s *Server) SendTradeSignal(ctx context.Context, signal *pb.TradeSignal) (*
 	if signal.Action == pb.TradeSignal_KILL_SWITCH {
 		log.Printf("🚨🚨🚨 EMERGENCY KILL-SWITCH RECEIVED FOR %s!", signal.Symbol)
 
-		// 1. Clear active trailing states and retrieve active positions
-		cleared := s.trailingMgr.ClearTrailsForSymbol(signal.Symbol)
-
-		// 2. Cancel all pending orders on exchange
-		err := s.client.CancelAllOrders(signal.Symbol)
+		// Use BotManager's emergency stop for this symbol
+		err := s.botMgr.EmergencyStopBot(signal.Symbol)
 		if err != nil {
-			log.Printf("Failed to cancel active orders during emergency: %v", err)
-		}
-
-		// 3. Close active positions using STOP_MARKET reduceOnly orders
-		for _, trail := range cleared {
-			escapeSide := "SELL"
-			if trail.Side == "SELL" {
-				escapeSide = "BUY"
-			}
-
-			log.Printf("🚨 Placing reduceOnly STOP_MARKET order to escape %s position (Qty: %.4f)", trail.Side, trail.Qty)
-			_, err := s.client.PlaceEmergencyStopMarket(trail.Symbol, escapeSide, trail.Qty)
-			if err != nil {
-				log.Printf("Failed to place emergency market order: %v", err)
-			}
+			log.Printf("BotManager emergency stop failed: %v", err)
 		}
 
 		return &pb.OrderState{
@@ -167,11 +232,16 @@ func (s *Server) SendTradeSignal(ctx context.Context, signal *pb.TradeSignal) (*
 		action = "SELL"
 	}
 
-	log.Printf("Received TradeSignal to execute: Symbol=%s, Action=%s, TargetPrice=%.2f, Qty=%.4f",
-		signal.Symbol, action, signal.Price, signal.Quantity)
+	orderType := "Limit"
+	if signal.Type == pb.TradeSignal_MARKET {
+		orderType = "Market"
+	}
+
+	log.Printf("Received TradeSignal to execute: Symbol=%s, Action=%s, TargetPrice=%.2f, Qty=%.4f, Type=%s",
+		signal.Symbol, action, signal.Price, signal.Quantity, orderType)
 
 	// Place order through private client. Includes Maker check.
-	orderId, filledPrice, finalQty, err := s.client.PlaceOrder(action, signal.Symbol, signal.Price, signal.Quantity)
+	orderId, filledPrice, finalQty, err := s.client.PlaceOrder(action, signal.Symbol, signal.Price, signal.Quantity, orderType)
 	if err != nil {
 		log.Printf("Trade Execution Failed: %v", err)
 		return &pb.OrderState{
@@ -183,15 +253,18 @@ func (s *Server) SendTradeSignal(ctx context.Context, signal *pb.TradeSignal) (*
 		}, nil
 	}
 
-	// Start Trailing TP using percentage offset to be symbol-agnostic.
-	trailingOffsetPct := 0.5
-	if raw := os.Getenv("TRAILING_OFFSET_PCT"); raw != "" {
-		if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
-			trailingOffsetPct = parsed
+	// Route the trailing TP to the correct bot's trailing manager
+	bot := s.botMgr.GetBot(signal.Symbol)
+	if bot != nil {
+		trailingOffsetPct := 0.5
+		if raw := os.Getenv("TRAILING_OFFSET_PCT"); raw != "" {
+			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && parsed > 0 {
+				trailingOffsetPct = parsed
+			}
 		}
+		trailingOffsetAbs := filledPrice * trailingOffsetPct / 100.0
+		bot.TrailingMgr.AddTrail(orderId, action, filledPrice, finalQty, trailingOffsetAbs)
 	}
-	trailingOffsetAbs := filledPrice * trailingOffsetPct / 100.0
-	s.trailingMgr.AddTrail(orderId, action, filledPrice, finalQty, trailingOffsetAbs)
 
 	state := &pb.OrderState{
 		SignalId:           signal.SignalId,

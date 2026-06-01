@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createChart } from 'lightweight-charts';
+import { useBotStore } from '../store/useBotStore';
 
 const TIMEFRAME_OPTIONS = [
   { value: 1, label: '1s' },
@@ -52,6 +53,15 @@ export default function TradingViewChart({ symbol, priceSeries, trades }) {
   const chartRef = useRef(null);
   const candleSeriesRef = useRef(null);
   const [timeframeSec, setTimeframeSec] = useState(60);
+  const bot = useBotStore((s) => s.bots[s.selectedSymbol]);
+  const supportWall = bot?.supportWall || 0;
+  const resistanceWall = bot?.resistanceWall || 0;
+  const position = bot?.position || { hasPosition: false };
+
+  const supportLineRef = useRef(null);
+  const resistanceLineRef = useRef(null);
+  const entryLineRef = useRef(null);
+  const tpLineRef = useRef(null);
 
   const candleData = useMemo(() => toCandles(priceSeries, timeframeSec), [priceSeries, timeframeSec]);
 
@@ -154,7 +164,70 @@ export default function TradingViewChart({ symbol, priceSeries, trades }) {
     }
 
     candleSeriesRef.current.setMarkers(markers);
-  }, [candleData, trades]);
+
+    // Update Price Lines
+    const series = candleSeriesRef.current;
+    if (supportLineRef.current) {
+      try { series.removePriceLine(supportLineRef.current); } catch {}
+      supportLineRef.current = null;
+    }
+    if (resistanceLineRef.current) {
+      try { series.removePriceLine(resistanceLineRef.current); } catch {}
+      resistanceLineRef.current = null;
+    }
+    if (entryLineRef.current) {
+      try { series.removePriceLine(entryLineRef.current); } catch {}
+      entryLineRef.current = null;
+    }
+    if (tpLineRef.current) {
+      try { series.removePriceLine(tpLineRef.current); } catch {}
+      tpLineRef.current = null;
+    }
+
+    if (supportWall > 0) {
+      supportLineRef.current = series.createPriceLine({
+        price: supportWall,
+        color: '#22c55e',
+        lineWidth: 1,
+        lineStyle: 1, // Dotted
+        axisLabelVisible: true,
+        title: 'Support Wall',
+      });
+    }
+
+    if (resistanceWall > 0) {
+      resistanceLineRef.current = series.createPriceLine({
+        price: resistanceWall,
+        color: '#ef4444',
+        lineWidth: 1,
+        lineStyle: 1, // Dotted
+        axisLabelVisible: true,
+        title: 'Resistance Wall',
+      });
+    }
+
+    if (position?.hasPosition && position.entryPrice > 0) {
+      entryLineRef.current = series.createPriceLine({
+        price: position.entryPrice,
+        color: '#f59e0b',
+        lineWidth: 2,
+        lineStyle: 0, // Solid
+        axisLabelVisible: true,
+        title: `Entry (${position.side})`,
+      });
+
+      if (position.tpPrice > 0) {
+        tpLineRef.current = series.createPriceLine({
+          price: position.tpPrice,
+          color: '#38bdf8',
+          lineWidth: 1.5,
+          lineStyle: 2, // Dashed
+          axisLabelVisible: true,
+          title: 'Trailing TP',
+        });
+      }
+    }
+  }, [candleData, trades, supportWall, resistanceWall, position]);
 
   return (
     <div className="panel chart-panel">

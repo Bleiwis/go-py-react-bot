@@ -1,21 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"log"
 	"net"
 	"os"
+	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 
 	"github.com/joho/godotenv"
+	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
 	"github.com/lewisbernal/trading-bot/backend-go/exchange"
 	"github.com/lewisbernal/trading-bot/backend-go/execution"
 	tradingServer "github.com/lewisbernal/trading-bot/backend-go/grpc"
 	pb "github.com/lewisbernal/trading-bot/backend-go/grpc/trading"
-	"github.com/lewisbernal/trading-bot/backend-go/lob"
 	"github.com/lewisbernal/trading-bot/backend-go/web"
 )
 
@@ -46,42 +50,22 @@ func main() {
 		LogEvent("Successfully loaded API credentials from .env file")
 	}
 
-	symbol := "BTCUSDT"
+	defaultSymbol := "BTCUSDT"
 	dryRun := os.Getenv("DRY_RUN") == "true"
 	if dryRun {
-		symbol = "AVNTUSDT"
+		defaultSymbol = "AVNTUSDT"
 	}
 
 	stateFilePath := "backend-state.json"
-	savedState, err := execution.LoadBackendState(stateFilePath)
-	if err != nil {
-		LogEvent("Warning: Failed to load backend state: %v", err)
-	} else if savedState != nil {
-		LogEvent("Successfully loaded persisted backend state. Configured symbol: %s", savedState.Symbol)
-		symbol = savedState.Symbol
-	}
-
-	// 1. Initialize Memory LOB
-	book := lob.NewOrderBook(symbol)
 
 	// Determine if private credentials are simulated
 	apiKey := os.Getenv("API_KEY")
 	apiSecret := os.Getenv("API_SECRET")
-	isSimulated := apiKey == "" || apiKey == "8XGF7VQ5haGqDrcgU4" || dryRun
+	isSimulated := apiKey == "" || dryRun
 
-	if savedState != nil {
-		if apiKey != "" && apiKey != "8XGF7VQ5haGqDrcgU4" && !dryRun {
-			isSimulated = savedState.IsSimulated
-		}
-	}
+	// Initialize Bybit Private Execution Client (shared across all bots)
+	bybitClient := exchange.NewBybitClient(apiKey, apiSecret, nil, isSimulated)
 
-	var connector *exchange.BybitConnector
-
-	// 2. Start WebSocket client (real-time connection to Bybit WebSocket)
-	connector = exchange.NewBybitConnector(symbol, book, !isSimulated)
-	go connector.Start()
-
-	// 3. Initialize Bybit Private Execution Client
 	if isSimulated {
 		if dryRun {
 			LogEvent("⚠️ RUNNING IN DRY RUN MODE (Historical LOB replayed locally)")
@@ -92,151 +76,202 @@ func main() {
 		LogEvent("🚀 RUNNING IN LIVE TRADING MODE (Bybit Testnet)")
 	}
 
-	bybitClient := exchange.NewBybitClient(apiKey, apiSecret, book, isSimulated)
+	// Initialize BotManager
+	useTestnet := !isSimulated
+	botMgr := botmanager.NewBotManager(bybitClient, useTestnet)
+	defer botMgr.Shutdown()
 
-	// 4. Initialize Trailing Take Profit Manager
-	trailingMgr := execution.NewTrailingManager(bybitClient, book)
-	if savedState != nil && len(savedState.ActiveTrails) > 0 {
-		trailingMgr.RestoreTrails(savedState.ActiveTrails)
-		LogEvent("Restored %d active trailing states from file", len(savedState.ActiveTrails))
+	bybitClient.OnOrderUpdate = func(orderId string, status string, symbol string) {
+		bot := botMgr.GetBot(symbol)
+		if bot != nil {
+			bot.TrailingMgr.UpdateTrailStatus(orderId, status)
+		}
 	}
-	trailingMgr.Start()
 
-	// 5. Initialize Web Dashboard Server Hub
+	// Initialize Web Dashboard Server Hub
 	webHub := web.NewWebHub()
 	webHub.BybitClient = bybitClient
 	webHub.Start()
 
+	var serverImpl *tradingServer.Server
+
 	// Save state helper
-	saveState := func(sim bool, stop bool, threshold float64, sym string, capVal float64) {
+	saveState := func() {
+		globalConfig := execution.GlobalConfig{
+			IsSimulated: webHub.GetIsSimulated(),
+			IsStopped:   webHub.GetIsStopped(),
+		}
+
+		bots := make(map[string]execution.BotSavedState)
+		allTrails := botMgr.GetAllTrailsMaps()
+
+		for _, sym := range botMgr.GetSymbols() {
+			config, exists := botMgr.GetBotConfig(sym)
+			if !exists {
+				continue
+			}
+			trails := allTrails[sym]
+			if trails == nil {
+				trails = make(map[string]execution.TrailState)
+			}
+			bots[sym] = execution.BotSavedState{
+				Symbol:          sym,
+				Capital:         config.Capital,
+				WallSensitivity: config.WallSensitivity,
+				StdThreshold:    config.StdThreshold,
+				RiskThreshold:   config.RiskThreshold,
+				IsActive:        config.IsActive,
+				ActiveTrails:    trails,
+			}
+		}
+
 		state := &execution.SavedState{
-			IsSimulated:   sim,
-			IsStopped:     stop,
-			RiskThreshold: threshold,
-			Symbol:        sym,
-			Capital:       capVal,
-			ActiveTrails:  trailingMgr.GetActiveTrailsMap(),
+			GlobalConfig: globalConfig,
+			Bots:         bots,
 		}
 		if err := execution.SaveBackendState(stateFilePath, state); err != nil {
 			log.Printf("Failed to save backend state: %v", err)
 		}
 	}
 
-	// Wire up state saving to trailing manager updates
-	trailingMgr.OnStateChange = func() {
-		saveState(bybitClient.IsSimulated(), bybitClient.IsStopped(), webHub.GetRiskThreshold(), book.Symbol, bybitClient.GetCapital())
+	// Wire up state saving to BotManager changes
+	botMgr.OnStateChange = func() {
+		saveState()
 	}
 
-	// Hook config changes from UI back to BybitClient
-	webHub.OnConfigChange = func(sim bool, stop bool, threshold float64, sym string, capVal float64) {
-		bybitClient.SetSimulated(sim)
-		bybitClient.SetStopped(stop)
-		bybitClient.SetCapital(capVal)
-		LogEvent("Config updated from Web UI: Simulated=%t, Stopped=%t, RiskThreshold=%.2f, Symbol=%s, Capital=%.2f",
-			sim, stop, threshold, sym, capVal)
+	// Load persisted state and restore bots
+	savedState, err := execution.LoadBackendState(stateFilePath)
+	if err != nil {
+		LogEvent("Warning: Failed to load backend state: %v", err)
+	}
 
-		// Dynamically update the connector's symbol if we're not in dry run
-		if connector != nil {
-			connector.SetSymbol(sym)
+	if savedState != nil && len(savedState.Bots) > 0 {
+		isSimulated = savedState.GlobalConfig.IsSimulated
+		if apiKey != "" && !dryRun {
+			// Only restore simulation flag if real credentials exist
+		} else {
+			isSimulated = true
+		}
+		bybitClient.SetSimulated(isSimulated)
+		bybitClient.SetStopped(savedState.GlobalConfig.IsStopped)
+
+		for sym, botState := range savedState.Bots {
+			config := botmanager.BotConfig{
+				Capital:         botState.Capital,
+				WallSensitivity: botState.WallSensitivity,
+				StdThreshold:    botState.StdThreshold,
+				RiskThreshold:   botState.RiskThreshold,
+				IsActive:        botState.IsActive,
+			}
+			if err := botMgr.AddBot(sym, config); err != nil {
+				LogEvent("Warning: Failed to restore bot %s: %v", sym, err)
+				continue
+			}
+			if len(botState.ActiveTrails) > 0 {
+				botMgr.RestoreBotTrails(sym, botState.ActiveTrails)
+				LogEvent("Restored %d active trails for %s", len(botState.ActiveTrails), sym)
+			}
+			LogEvent("Restored bot: %s (active=%t, capital=%.2f)", sym, config.IsActive, config.Capital)
 		}
 
-		saveState(sim, stop, threshold, sym, capVal)
+		webHub.UpdateGlobalConfig(isSimulated, savedState.GlobalConfig.IsStopped)
+	} else {
+		// No saved state — create default bot
+		bybitClient.SetSimulated(isSimulated)
+		defaultConfig := botmanager.DefaultBotConfig()
+		defaultConfig.IsActive = true // Default bot starts active
+		if err := botMgr.AddBot(defaultSymbol, defaultConfig); err != nil {
+			LogEvent("Failed to create default bot: %v", err)
+		} else {
+			LogEvent("Created default bot: %s", defaultSymbol)
+		}
+		webHub.UpdateGlobalConfig(isSimulated, false)
+	}
+
+	// Hook global config changes from UI
+	webHub.OnGlobalConfigChange = func(sim bool, stop bool) {
+		bybitClient.SetSimulated(sim)
+		bybitClient.SetStopped(stop)
+		LogEvent("Global config updated: Simulated=%t, Stopped=%t", sim, stop)
 
 		if stop {
 			LogEvent("🚨🚨🚨 EMERGENCY KILL-SWITCH TRIGGERED FROM WEB PANEL!")
-			// Cancel all pending orders on exchange
-			err := bybitClient.CancelAllOrders(sym)
-			if err != nil {
-				LogEvent("Failed to cancel active orders during emergency: %v", err)
-			}
-
-			// Clear active trailing states and retrieve active positions
-			cleared := trailingMgr.ClearTrailsForSymbol(sym)
-			for _, trail := range cleared {
-				escapeSide := "SELL"
-				if trail.Side == "SELL" {
-					escapeSide = "BUY"
-				}
-				LogEvent("🚨 Placing emergency reduceOnly market order to close %s position (Qty: %.4f)", trail.Side, trail.Qty)
-				_, err := bybitClient.PlaceEmergencyStopMarket(trail.Symbol, escapeSide, trail.Qty)
-				if err != nil {
-					LogEvent("Failed to place emergency market order: %v", err)
-				}
-			}
+			botMgr.EmergencyStopAll()
 		}
+
+		saveState()
 	}
 
-	// Set initial configuration parameters in the hub
-	initStop := false
-	initThresh := 2.5
-	initCap := 100.0
-	if savedState != nil {
-		initStop = savedState.IsStopped
-		initThresh = savedState.RiskThreshold
-		initCap = savedState.Capital
+	// Hook per-bot config changes from UI
+	webHub.OnBotConfigChange = func(symbol string, config botmanager.BotConfig) {
+		LogEvent("Bot %s config updated: capital=%.2f, wallSens=%.2f, stdThresh=%.2f, active=%t",
+			symbol, config.Capital, config.WallSensitivity, config.StdThreshold, config.IsActive)
+
+		if serverImpl != nil {
+			serverImpl.PushConfigUpdate(symbol, config.WallSensitivity, config.StdThreshold)
+		}
+
+		saveState()
 	}
-	bybitClient.SetCapital(initCap)
-	bybitClient.SetStopped(initStop)
-	webHub.UpdateConfig(isSimulated, initStop, initThresh, symbol, initCap)
 
 	// Start Telemetry Broadcast Loop (Pipes live updates to dashboard)
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond) // 10 Hz telemetry rate
+		goPid := os.Getpid()
+		var goCpu, goMem, pyCpu, pyMem float64
+		var tickCount int
+
 		for range ticker.C {
-			bids, asks := book.GetSnapshot(200)
-
-			// Format orderbook levels to [price, quantity]
-			formattedBids := make([][2]float64, len(bids))
-			for i, b := range bids {
-				formattedBids[i] = [2]float64{b.Price, b.Quantity}
-			}
-			formattedAsks := make([][2]float64, len(asks))
-			for i, a := range asks {
-				formattedAsks[i] = [2]float64{a.Price, a.Quantity}
+			tickCount++
+			if tickCount%10 == 0 { // Query process stats once per second
+				goCpu, goMem = getProcessResourceUsage(goPid)
+				pyCpu, pyMem = getAggregatePythonResourceUsage()
 			}
 
-			// Get active position from trailing manager
-			trails := trailingMgr.GetActiveTrails()
-			var hasPos bool
-			var pSide string
-			var pEntry, pQty, tpVal, peakVal float64
-
-			if len(trails) > 0 {
-				hasPos = true
-				pSide = trails[0].Side
-				pEntry = trails[0].EntryPrice
-				pQty = trails[0].Qty
-				tpVal = trails[0].TPPrice
-				peakVal = trails[0].PeakPrice
-			}
+			// Collect all bot telemetry
+			botTelemetry := botMgr.GetAllTelemetry()
 
 			logMu.Lock()
 			logsCopy := make([]string, len(logBuffer))
 			copy(logsCopy, logBuffer)
 			logMu.Unlock()
 
-			payload := &web.TelemetryPayload{
-				Bids:          formattedBids,
-				Asks:          formattedAsks,
-				Symbol:        book.Symbol,
-				HasPosition:   hasPos,
-				PositionSide:  pSide,
-				PositionEntry: pEntry,
-				PositionQty:   pQty,
-				TPPrice:       tpVal,
-				PeakPrice:     peakVal,
-				Logs:          logsCopy,
-				Capital:       bybitClient.GetCapital(),
+			// Get Connector & gRPC Latencies (use any bot's connector for Bybit latency)
+			var bybitLat int64
+			for _, sym := range botMgr.GetSymbols() {
+				bot := botMgr.GetBot(sym)
+				if bot != nil && bot.Connector != nil {
+					lat := bot.Connector.GetLastLatencyMs()
+					if lat > bybitLat {
+						bybitLat = lat
+					}
+				}
 			}
 
-			webHub.Broadcast(payload)
+			var grpcLat int64
+			if serverImpl != nil {
+				grpcLat = serverImpl.GetLastGrpcLatencyMs()
+			}
+
+			payload := &web.MultiTelemetryPayload{
+				Bots:           botTelemetry,
+				Logs:           logsCopy,
+				BybitLatencyMs: bybitLat,
+				GrpcLatencyMs:  grpcLat,
+				GoCpu:          goCpu,
+				GoMem:          goMem,
+				PyCpu:          pyCpu,
+				PyMem:          pyMem,
+			}
+
+			webHub.BroadcastMulti(payload)
 		}
 	}()
 
-	// 6. Spawn HTTP Web Server serving static files from '../frontend/dist'
-	go web.StartServer(webHub, "../frontend/dist")
+	// Spawn HTTP Web Server
+	go web.StartServer(webHub, botMgr, "../frontend/dist")
 
-	// 7. Start gRPC Server for Python communication
+	// Start gRPC Server for Python communication
 	port := ":50051"
 	lis, err := net.Listen("tcp", port)
 	if err != nil {
@@ -251,7 +286,7 @@ func main() {
 		grpc.MaxRecvMsgSize(maxMessageSize),
 	)
 
-	serverImpl := tradingServer.NewServer(book, bybitClient, trailingMgr)
+	serverImpl = tradingServer.NewServer(botMgr, bybitClient)
 	pb.RegisterTradingServiceServer(grpcServer, serverImpl)
 
 	LogEvent("Starting Go gRPC server on port %s...", port)
@@ -259,4 +294,56 @@ func main() {
 	if err := grpcServer.Serve(lis); err != nil {
 		LogEvent("Failed to serve gRPC: %v", err)
 	}
+}
+
+func getProcessResourceUsage(pid int) (float64, float64) {
+	if pid <= 0 {
+		return 0, 0
+	}
+	cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "%cpu,rss")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	err := cmd.Run()
+	if err != nil {
+		return 0, 0
+	}
+	lines := strings.Split(out.String(), "\n")
+	if len(lines) < 2 {
+		return 0, 0
+	}
+	fields := strings.Fields(lines[1])
+	if len(fields) < 2 {
+		return 0, 0
+	}
+	cpu, _ := strconv.ParseFloat(fields[0], 64)
+	rssKb, _ := strconv.ParseFloat(fields[1], 64)
+	rssMb := rssKb / 1024.0
+	return cpu, rssMb
+}
+
+// getAggregatePythonResourceUsage sums CPU and memory from all Python client processes.
+func getAggregatePythonResourceUsage() (float64, float64) {
+	cmd := exec.Command("pgrep", "-f", "strategy-python/grpc/client.py")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		return 0, 0
+	}
+
+	var totalCpu, totalMem float64
+	pidStr := strings.TrimSpace(out.String())
+	for _, line := range strings.Split(pidStr, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(line)
+		if err != nil {
+			continue
+		}
+		cpu, mem := getProcessResourceUsage(pid)
+		totalCpu += cpu
+		totalMem += mem
+	}
+	return totalCpu, totalMem
 }

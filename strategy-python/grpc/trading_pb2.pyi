@@ -37,10 +37,12 @@ class TradeSignal(_message.Message):
         BUY: _ClassVar[TradeSignal.Action]
         SELL: _ClassVar[TradeSignal.Action]
         KILL_SWITCH: _ClassVar[TradeSignal.Action]
+        CANCEL: _ClassVar[TradeSignal.Action]
     ACTION_UNSPECIFIED: TradeSignal.Action
     BUY: TradeSignal.Action
     SELL: TradeSignal.Action
     KILL_SWITCH: TradeSignal.Action
+    CANCEL: TradeSignal.Action
     class OrderType(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = ()
         ORDER_TYPE_UNSPECIFIED: _ClassVar[TradeSignal.OrderType]
@@ -102,7 +104,57 @@ class OrderState(_message.Message):
     def __init__(self, signal_id: _Optional[str] = ..., order_id: _Optional[str] = ..., symbol: _Optional[str] = ..., status: _Optional[_Union[OrderState.Status, str]] = ..., average_filled_price: _Optional[float] = ..., filled_quantity: _Optional[float] = ..., remaining_quantity: _Optional[float] = ..., message: _Optional[str] = ..., timestamp_ns: _Optional[int] = ...) -> None: ...
 
 class MarketDataRequest(_message.Message):
-    __slots__ = ("symbol",)
+    __slots__ = ("symbol", "timestamp_ns")
     SYMBOL_FIELD_NUMBER: _ClassVar[int]
+    TIMESTAMP_NS_FIELD_NUMBER: _ClassVar[int]
     symbol: str
-    def __init__(self, symbol: _Optional[str] = ...) -> None: ...
+    timestamp_ns: int
+    def __init__(self, symbol: _Optional[str] = ..., timestamp_ns: _Optional[int] = ...) -> None: ...
+
+class FillEvent(_message.Message):
+    __slots__ = ("order_id", "symbol", "side", "price", "quantity", "fee", "timestamp_ns")
+    ORDER_ID_FIELD_NUMBER: _ClassVar[int]
+    SYMBOL_FIELD_NUMBER: _ClassVar[int]
+    SIDE_FIELD_NUMBER: _ClassVar[int]
+    PRICE_FIELD_NUMBER: _ClassVar[int]
+    QUANTITY_FIELD_NUMBER: _ClassVar[int]
+    FEE_FIELD_NUMBER: _ClassVar[int]
+    TIMESTAMP_NS_FIELD_NUMBER: _ClassVar[int]
+    order_id: str
+    symbol: str
+    side: str
+    price: float
+    quantity: float
+    fee: float
+    timestamp_ns: int
+    def __init__(self, order_id: _Optional[str] = ..., symbol: _Optional[str] = ..., side: _Optional[str] = ..., price: _Optional[float] = ..., quantity: _Optional[float] = ..., fee: _Optional[float] = ..., timestamp_ns: _Optional[int] = ...) -> None: ...
+
+class EOFEvent(_message.Message):
+    __slots__ = ("total_frames", "timestamp_ns")
+    TOTAL_FRAMES_FIELD_NUMBER: _ClassVar[int]
+    TIMESTAMP_NS_FIELD_NUMBER: _ClassVar[int]
+    total_frames: int
+    timestamp_ns: int
+    def __init__(self, total_frames: _Optional[int] = ..., timestamp_ns: _Optional[int] = ...) -> None: ...
+
+class ConfigEvent(_message.Message):
+    __slots__ = ("wall_sensitivity", "std_threshold", "timestamp_ns")
+    WALL_SENSITIVITY_FIELD_NUMBER: _ClassVar[int]
+    STD_THRESHOLD_FIELD_NUMBER: _ClassVar[int]
+    TIMESTAMP_NS_FIELD_NUMBER: _ClassVar[int]
+    wall_sensitivity: float
+    std_threshold: float
+    timestamp_ns: int
+    def __init__(self, wall_sensitivity: _Optional[float] = ..., std_threshold: _Optional[float] = ..., timestamp_ns: _Optional[int] = ...) -> None: ...
+
+class MarketEvent(_message.Message):
+    __slots__ = ("delta", "fill", "eof", "config")
+    DELTA_FIELD_NUMBER: _ClassVar[int]
+    FILL_FIELD_NUMBER: _ClassVar[int]
+    EOF_FIELD_NUMBER: _ClassVar[int]
+    CONFIG_FIELD_NUMBER: _ClassVar[int]
+    delta: OrderBookDelta
+    fill: FillEvent
+    eof: EOFEvent
+    config: ConfigEvent
+    def __init__(self, delta: _Optional[_Union[OrderBookDelta, _Mapping]] = ..., fill: _Optional[_Union[FillEvent, _Mapping]] = ..., eof: _Optional[_Union[EOFEvent, _Mapping]] = ..., config: _Optional[_Union[ConfigEvent, _Mapping]] = ...) -> None: ...

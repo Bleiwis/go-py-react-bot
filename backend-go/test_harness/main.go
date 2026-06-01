@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 
 	pb "github.com/lewisbernal/trading-bot/backend-go/grpc/trading"
+	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
 	"github.com/lewisbernal/trading-bot/backend-go/lob"
 	"github.com/lewisbernal/trading-bot/backend-go/web"
 )
@@ -309,17 +310,22 @@ func (s *TestServer) StreamMarketData(stream pb.TradingService_StreamMarketDataS
 			copy(logsCopy, logBuffer)
 			logMu.Unlock()
 
-			s.hub.Broadcast(&web.TelemetryPayload{
-				Bids:          formattedBids,
-				Asks:          formattedAsks,
-				TimestampNs:   uint64(msg.Ts * 1_000_000),
-				Symbol:        symbol,
-				Logs:          logsCopy,
-				HasPosition:   hasPos,
-				PositionSide:  posSide,
-				PositionEntry: posEntry,
-				PositionQty:   posQty,
-				LastFill:      lastFill,
+			botTelemetry := map[string]*botmanager.BotTelemetry{
+				symbol: {
+					Bids:          formattedBids,
+					Asks:          formattedAsks,
+					Symbol:        symbol,
+					IsActive:      true,
+					HasPosition:   hasPos,
+					PositionSide:  posSide,
+					PositionEntry: posEntry,
+					PositionQty:   posQty,
+				},
+			}
+			s.hub.BroadcastMulti(&web.MultiTelemetryPayload{
+				Bots:     botTelemetry,
+				Logs:     logsCopy,
+				LastFill: lastFill,
 			})
 		}
 
@@ -472,9 +478,9 @@ func main() {
 
 	webHub := web.NewWebHub()
 	webHub.Start()
-	webHub.UpdateConfig(true, false, 2.5, "BTCUSDT", 100.0)
+	webHub.UpdateGlobalConfig(true, false)
 	serverImpl.hub = webHub
-	go web.StartServer(webHub, "../frontend/dist")
+	go web.StartServer(webHub, nil, "../frontend/dist")
 
 	tradingMode := os.Getenv("TRADING_MODE")
 	if tradingMode == "" {

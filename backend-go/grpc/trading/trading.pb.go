@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v7.35.0
-// source: trading.proto
+// source: proto/trading.proto
 
 package trading
 
@@ -60,11 +60,11 @@ func (x TradeSignal_Action) String() string {
 }
 
 func (TradeSignal_Action) Descriptor() protoreflect.EnumDescriptor {
-	return file_trading_proto_enumTypes[0].Descriptor()
+	return file_proto_trading_proto_enumTypes[0].Descriptor()
 }
 
 func (TradeSignal_Action) Type() protoreflect.EnumType {
-	return &file_trading_proto_enumTypes[0]
+	return &file_proto_trading_proto_enumTypes[0]
 }
 
 func (x TradeSignal_Action) Number() protoreflect.EnumNumber {
@@ -73,7 +73,7 @@ func (x TradeSignal_Action) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TradeSignal_Action.Descriptor instead.
 func (TradeSignal_Action) EnumDescriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{2, 0}
+	return file_proto_trading_proto_rawDescGZIP(), []int{2, 0}
 }
 
 type TradeSignal_OrderType int32
@@ -109,11 +109,11 @@ func (x TradeSignal_OrderType) String() string {
 }
 
 func (TradeSignal_OrderType) Descriptor() protoreflect.EnumDescriptor {
-	return file_trading_proto_enumTypes[1].Descriptor()
+	return file_proto_trading_proto_enumTypes[1].Descriptor()
 }
 
 func (TradeSignal_OrderType) Type() protoreflect.EnumType {
-	return &file_trading_proto_enumTypes[1]
+	return &file_proto_trading_proto_enumTypes[1]
 }
 
 func (x TradeSignal_OrderType) Number() protoreflect.EnumNumber {
@@ -122,7 +122,7 @@ func (x TradeSignal_OrderType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TradeSignal_OrderType.Descriptor instead.
 func (TradeSignal_OrderType) EnumDescriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{2, 1}
+	return file_proto_trading_proto_rawDescGZIP(), []int{2, 1}
 }
 
 type OrderState_Status int32
@@ -167,11 +167,11 @@ func (x OrderState_Status) String() string {
 }
 
 func (OrderState_Status) Descriptor() protoreflect.EnumDescriptor {
-	return file_trading_proto_enumTypes[2].Descriptor()
+	return file_proto_trading_proto_enumTypes[2].Descriptor()
 }
 
 func (OrderState_Status) Type() protoreflect.EnumType {
-	return &file_trading_proto_enumTypes[2]
+	return &file_proto_trading_proto_enumTypes[2]
 }
 
 func (x OrderState_Status) Number() protoreflect.EnumNumber {
@@ -180,7 +180,7 @@ func (x OrderState_Status) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OrderState_Status.Descriptor instead.
 func (OrderState_Status) EnumDescriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{3, 0}
+	return file_proto_trading_proto_rawDescGZIP(), []int{3, 0}
 }
 
 // Represents a price and quantity level in the order book.
@@ -194,7 +194,7 @@ type LimitLevel struct {
 
 func (x *LimitLevel) Reset() {
 	*x = LimitLevel{}
-	mi := &file_trading_proto_msgTypes[0]
+	mi := &file_proto_trading_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -206,7 +206,7 @@ func (x *LimitLevel) String() string {
 func (*LimitLevel) ProtoMessage() {}
 
 func (x *LimitLevel) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[0]
+	mi := &file_proto_trading_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -219,7 +219,7 @@ func (x *LimitLevel) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LimitLevel.ProtoReflect.Descriptor instead.
 func (*LimitLevel) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{0}
+	return file_proto_trading_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *LimitLevel) GetPrice() float64 {
@@ -250,7 +250,7 @@ type OrderBookDelta struct {
 
 func (x *OrderBookDelta) Reset() {
 	*x = OrderBookDelta{}
-	mi := &file_trading_proto_msgTypes[1]
+	mi := &file_proto_trading_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -262,7 +262,7 @@ func (x *OrderBookDelta) String() string {
 func (*OrderBookDelta) ProtoMessage() {}
 
 func (x *OrderBookDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[1]
+	mi := &file_proto_trading_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -275,7 +275,7 @@ func (x *OrderBookDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrderBookDelta.ProtoReflect.Descriptor instead.
 func (*OrderBookDelta) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{1}
+	return file_proto_trading_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *OrderBookDelta) GetSymbol() string {
@@ -329,7 +329,7 @@ type TradeSignal struct {
 
 func (x *TradeSignal) Reset() {
 	*x = TradeSignal{}
-	mi := &file_trading_proto_msgTypes[2]
+	mi := &file_proto_trading_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -341,7 +341,7 @@ func (x *TradeSignal) String() string {
 func (*TradeSignal) ProtoMessage() {}
 
 func (x *TradeSignal) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[2]
+	mi := &file_proto_trading_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -354,7 +354,7 @@ func (x *TradeSignal) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TradeSignal.ProtoReflect.Descriptor instead.
 func (*TradeSignal) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{2}
+	return file_proto_trading_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *TradeSignal) GetSignalId() string {
@@ -424,7 +424,7 @@ type OrderState struct {
 
 func (x *OrderState) Reset() {
 	*x = OrderState{}
-	mi := &file_trading_proto_msgTypes[3]
+	mi := &file_proto_trading_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -436,7 +436,7 @@ func (x *OrderState) String() string {
 func (*OrderState) ProtoMessage() {}
 
 func (x *OrderState) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[3]
+	mi := &file_proto_trading_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -449,7 +449,7 @@ func (x *OrderState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OrderState.ProtoReflect.Descriptor instead.
 func (*OrderState) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{3}
+	return file_proto_trading_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *OrderState) GetSignalId() string {
@@ -519,13 +519,14 @@ func (x *OrderState) GetTimestampNs() uint64 {
 type MarketDataRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Symbol        string                 `protobuf:"bytes,1,opt,name=symbol,proto3" json:"symbol,omitempty"`
+	TimestampNs   uint64                 `protobuf:"varint,2,opt,name=timestamp_ns,json=timestampNs,proto3" json:"timestamp_ns,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *MarketDataRequest) Reset() {
 	*x = MarketDataRequest{}
-	mi := &file_trading_proto_msgTypes[4]
+	mi := &file_proto_trading_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -537,7 +538,7 @@ func (x *MarketDataRequest) String() string {
 func (*MarketDataRequest) ProtoMessage() {}
 
 func (x *MarketDataRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[4]
+	mi := &file_proto_trading_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -550,7 +551,7 @@ func (x *MarketDataRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarketDataRequest.ProtoReflect.Descriptor instead.
 func (*MarketDataRequest) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{4}
+	return file_proto_trading_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *MarketDataRequest) GetSymbol() string {
@@ -558,6 +559,13 @@ func (x *MarketDataRequest) GetSymbol() string {
 		return x.Symbol
 	}
 	return ""
+}
+
+func (x *MarketDataRequest) GetTimestampNs() uint64 {
+	if x != nil {
+		return x.TimestampNs
+	}
+	return 0
 }
 
 type FillEvent struct {
@@ -575,7 +583,7 @@ type FillEvent struct {
 
 func (x *FillEvent) Reset() {
 	*x = FillEvent{}
-	mi := &file_trading_proto_msgTypes[5]
+	mi := &file_proto_trading_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -587,7 +595,7 @@ func (x *FillEvent) String() string {
 func (*FillEvent) ProtoMessage() {}
 
 func (x *FillEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[5]
+	mi := &file_proto_trading_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -600,7 +608,7 @@ func (x *FillEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FillEvent.ProtoReflect.Descriptor instead.
 func (*FillEvent) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{5}
+	return file_proto_trading_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *FillEvent) GetOrderId() string {
@@ -662,7 +670,7 @@ type EOFEvent struct {
 
 func (x *EOFEvent) Reset() {
 	*x = EOFEvent{}
-	mi := &file_trading_proto_msgTypes[6]
+	mi := &file_proto_trading_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -674,7 +682,7 @@ func (x *EOFEvent) String() string {
 func (*EOFEvent) ProtoMessage() {}
 
 func (x *EOFEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[6]
+	mi := &file_proto_trading_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -687,7 +695,7 @@ func (x *EOFEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EOFEvent.ProtoReflect.Descriptor instead.
 func (*EOFEvent) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{6}
+	return file_proto_trading_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *EOFEvent) GetTotalFrames() uint64 {
@@ -704,6 +712,66 @@ func (x *EOFEvent) GetTimestampNs() uint64 {
 	return 0
 }
 
+type ConfigEvent struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	WallSensitivity float64                `protobuf:"fixed64,1,opt,name=wall_sensitivity,json=wallSensitivity,proto3" json:"wall_sensitivity,omitempty"`
+	StdThreshold    float64                `protobuf:"fixed64,2,opt,name=std_threshold,json=stdThreshold,proto3" json:"std_threshold,omitempty"`
+	TimestampNs     uint64                 `protobuf:"varint,3,opt,name=timestamp_ns,json=timestampNs,proto3" json:"timestamp_ns,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ConfigEvent) Reset() {
+	*x = ConfigEvent{}
+	mi := &file_proto_trading_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfigEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfigEvent) ProtoMessage() {}
+
+func (x *ConfigEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_trading_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfigEvent.ProtoReflect.Descriptor instead.
+func (*ConfigEvent) Descriptor() ([]byte, []int) {
+	return file_proto_trading_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ConfigEvent) GetWallSensitivity() float64 {
+	if x != nil {
+		return x.WallSensitivity
+	}
+	return 0
+}
+
+func (x *ConfigEvent) GetStdThreshold() float64 {
+	if x != nil {
+		return x.StdThreshold
+	}
+	return 0
+}
+
+func (x *ConfigEvent) GetTimestampNs() uint64 {
+	if x != nil {
+		return x.TimestampNs
+	}
+	return 0
+}
+
 type MarketEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Event:
@@ -711,6 +779,7 @@ type MarketEvent struct {
 	//	*MarketEvent_Delta
 	//	*MarketEvent_Fill
 	//	*MarketEvent_Eof
+	//	*MarketEvent_Config
 	Event         isMarketEvent_Event `protobuf_oneof:"event"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -718,7 +787,7 @@ type MarketEvent struct {
 
 func (x *MarketEvent) Reset() {
 	*x = MarketEvent{}
-	mi := &file_trading_proto_msgTypes[7]
+	mi := &file_proto_trading_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -730,7 +799,7 @@ func (x *MarketEvent) String() string {
 func (*MarketEvent) ProtoMessage() {}
 
 func (x *MarketEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_trading_proto_msgTypes[7]
+	mi := &file_proto_trading_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -743,7 +812,7 @@ func (x *MarketEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MarketEvent.ProtoReflect.Descriptor instead.
 func (*MarketEvent) Descriptor() ([]byte, []int) {
-	return file_trading_proto_rawDescGZIP(), []int{7}
+	return file_proto_trading_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *MarketEvent) GetEvent() isMarketEvent_Event {
@@ -780,6 +849,15 @@ func (x *MarketEvent) GetEof() *EOFEvent {
 	return nil
 }
 
+func (x *MarketEvent) GetConfig() *ConfigEvent {
+	if x != nil {
+		if x, ok := x.Event.(*MarketEvent_Config); ok {
+			return x.Config
+		}
+	}
+	return nil
+}
+
 type isMarketEvent_Event interface {
 	isMarketEvent_Event()
 }
@@ -796,17 +874,23 @@ type MarketEvent_Eof struct {
 	Eof *EOFEvent `protobuf:"bytes,3,opt,name=eof,proto3,oneof"`
 }
 
+type MarketEvent_Config struct {
+	Config *ConfigEvent `protobuf:"bytes,4,opt,name=config,proto3,oneof"`
+}
+
 func (*MarketEvent_Delta) isMarketEvent_Event() {}
 
 func (*MarketEvent_Fill) isMarketEvent_Event() {}
 
 func (*MarketEvent_Eof) isMarketEvent_Event() {}
 
-var File_trading_proto protoreflect.FileDescriptor
+func (*MarketEvent_Config) isMarketEvent_Event() {}
 
-const file_trading_proto_rawDesc = "" +
+var File_proto_trading_proto protoreflect.FileDescriptor
+
+const file_proto_trading_proto_rawDesc = "" +
 	"\n" +
-	"\rtrading.proto\x12\atrading\">\n" +
+	"\x13proto/trading.proto\x12\atrading\">\n" +
 	"\n" +
 	"LimitLevel\x12\x14\n" +
 	"\x05price\x18\x01 \x01(\x01R\x05price\x12\x1a\n" +
@@ -855,9 +939,10 @@ const file_trading_proto_rawDesc = "" +
 	"\x06FILLED\x10\x02\x12\x14\n" +
 	"\x10PARTIALLY_FILLED\x10\x03\x12\r\n" +
 	"\tCANCELLED\x10\x04\x12\f\n" +
-	"\bREJECTED\x10\x05\"+\n" +
+	"\bREJECTED\x10\x05\"N\n" +
 	"\x11MarketDataRequest\x12\x16\n" +
-	"\x06symbol\x18\x01 \x01(\tR\x06symbol\"\xb9\x01\n" +
+	"\x06symbol\x18\x01 \x01(\tR\x06symbol\x12!\n" +
+	"\ftimestamp_ns\x18\x02 \x01(\x04R\vtimestampNs\"\xb9\x01\n" +
 	"\tFillEvent\x12\x19\n" +
 	"\border_id\x18\x01 \x01(\tR\aorderId\x12\x16\n" +
 	"\x06symbol\x18\x02 \x01(\tR\x06symbol\x12\x12\n" +
@@ -868,31 +953,36 @@ const file_trading_proto_rawDesc = "" +
 	"\ftimestamp_ns\x18\a \x01(\x04R\vtimestampNs\"P\n" +
 	"\bEOFEvent\x12!\n" +
 	"\ftotal_frames\x18\x01 \x01(\x04R\vtotalFrames\x12!\n" +
-	"\ftimestamp_ns\x18\x02 \x01(\x04R\vtimestampNs\"\x98\x01\n" +
+	"\ftimestamp_ns\x18\x02 \x01(\x04R\vtimestampNs\"\x80\x01\n" +
+	"\vConfigEvent\x12)\n" +
+	"\x10wall_sensitivity\x18\x01 \x01(\x01R\x0fwallSensitivity\x12#\n" +
+	"\rstd_threshold\x18\x02 \x01(\x01R\fstdThreshold\x12!\n" +
+	"\ftimestamp_ns\x18\x03 \x01(\x04R\vtimestampNs\"\xc8\x01\n" +
 	"\vMarketEvent\x12/\n" +
 	"\x05delta\x18\x01 \x01(\v2\x17.trading.OrderBookDeltaH\x00R\x05delta\x12(\n" +
 	"\x04fill\x18\x02 \x01(\v2\x12.trading.FillEventH\x00R\x04fill\x12%\n" +
-	"\x03eof\x18\x03 \x01(\v2\x11.trading.EOFEventH\x00R\x03eofB\a\n" +
+	"\x03eof\x18\x03 \x01(\v2\x11.trading.EOFEventH\x00R\x03eof\x12.\n" +
+	"\x06config\x18\x04 \x01(\v2\x14.trading.ConfigEventH\x00R\x06configB\a\n" +
 	"\x05event2\x98\x01\n" +
 	"\x0eTradingService\x12H\n" +
 	"\x10StreamMarketData\x12\x1a.trading.MarketDataRequest\x1a\x14.trading.MarketEvent(\x010\x01\x12<\n" +
 	"\x0fSendTradeSignal\x12\x14.trading.TradeSignal\x1a\x13.trading.OrderStateB<Z:github.com/lewisbernal/trading-bot/backend-go/grpc/tradingb\x06proto3"
 
 var (
-	file_trading_proto_rawDescOnce sync.Once
-	file_trading_proto_rawDescData []byte
+	file_proto_trading_proto_rawDescOnce sync.Once
+	file_proto_trading_proto_rawDescData []byte
 )
 
-func file_trading_proto_rawDescGZIP() []byte {
-	file_trading_proto_rawDescOnce.Do(func() {
-		file_trading_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_trading_proto_rawDesc), len(file_trading_proto_rawDesc)))
+func file_proto_trading_proto_rawDescGZIP() []byte {
+	file_proto_trading_proto_rawDescOnce.Do(func() {
+		file_proto_trading_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_trading_proto_rawDesc), len(file_proto_trading_proto_rawDesc)))
 	})
-	return file_trading_proto_rawDescData
+	return file_proto_trading_proto_rawDescData
 }
 
-var file_trading_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_trading_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
-var file_trading_proto_goTypes = []any{
+var file_proto_trading_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
+var file_proto_trading_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_proto_trading_proto_goTypes = []any{
 	(TradeSignal_Action)(0),    // 0: trading.TradeSignal.Action
 	(TradeSignal_OrderType)(0), // 1: trading.TradeSignal.OrderType
 	(OrderState_Status)(0),     // 2: trading.OrderState.Status
@@ -903,9 +993,10 @@ var file_trading_proto_goTypes = []any{
 	(*MarketDataRequest)(nil),  // 7: trading.MarketDataRequest
 	(*FillEvent)(nil),          // 8: trading.FillEvent
 	(*EOFEvent)(nil),           // 9: trading.EOFEvent
-	(*MarketEvent)(nil),        // 10: trading.MarketEvent
+	(*ConfigEvent)(nil),        // 10: trading.ConfigEvent
+	(*MarketEvent)(nil),        // 11: trading.MarketEvent
 }
-var file_trading_proto_depIdxs = []int32{
+var file_proto_trading_proto_depIdxs = []int32{
 	3,  // 0: trading.OrderBookDelta.bids:type_name -> trading.LimitLevel
 	3,  // 1: trading.OrderBookDelta.asks:type_name -> trading.LimitLevel
 	0,  // 2: trading.TradeSignal.action:type_name -> trading.TradeSignal.Action
@@ -914,43 +1005,45 @@ var file_trading_proto_depIdxs = []int32{
 	4,  // 5: trading.MarketEvent.delta:type_name -> trading.OrderBookDelta
 	8,  // 6: trading.MarketEvent.fill:type_name -> trading.FillEvent
 	9,  // 7: trading.MarketEvent.eof:type_name -> trading.EOFEvent
-	7,  // 8: trading.TradingService.StreamMarketData:input_type -> trading.MarketDataRequest
-	5,  // 9: trading.TradingService.SendTradeSignal:input_type -> trading.TradeSignal
-	10, // 10: trading.TradingService.StreamMarketData:output_type -> trading.MarketEvent
-	6,  // 11: trading.TradingService.SendTradeSignal:output_type -> trading.OrderState
-	10, // [10:12] is the sub-list for method output_type
-	8,  // [8:10] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	10, // 8: trading.MarketEvent.config:type_name -> trading.ConfigEvent
+	7,  // 9: trading.TradingService.StreamMarketData:input_type -> trading.MarketDataRequest
+	5,  // 10: trading.TradingService.SendTradeSignal:input_type -> trading.TradeSignal
+	11, // 11: trading.TradingService.StreamMarketData:output_type -> trading.MarketEvent
+	6,  // 12: trading.TradingService.SendTradeSignal:output_type -> trading.OrderState
+	11, // [11:13] is the sub-list for method output_type
+	9,  // [9:11] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
-func init() { file_trading_proto_init() }
-func file_trading_proto_init() {
-	if File_trading_proto != nil {
+func init() { file_proto_trading_proto_init() }
+func file_proto_trading_proto_init() {
+	if File_proto_trading_proto != nil {
 		return
 	}
-	file_trading_proto_msgTypes[7].OneofWrappers = []any{
+	file_proto_trading_proto_msgTypes[8].OneofWrappers = []any{
 		(*MarketEvent_Delta)(nil),
 		(*MarketEvent_Fill)(nil),
 		(*MarketEvent_Eof)(nil),
+		(*MarketEvent_Config)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_trading_proto_rawDesc), len(file_trading_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_trading_proto_rawDesc), len(file_proto_trading_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   8,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_trading_proto_goTypes,
-		DependencyIndexes: file_trading_proto_depIdxs,
-		EnumInfos:         file_trading_proto_enumTypes,
-		MessageInfos:      file_trading_proto_msgTypes,
+		GoTypes:           file_proto_trading_proto_goTypes,
+		DependencyIndexes: file_proto_trading_proto_depIdxs,
+		EnumInfos:         file_proto_trading_proto_enumTypes,
+		MessageInfos:      file_proto_trading_proto_msgTypes,
 	}.Build()
-	File_trading_proto = out.File
-	file_trading_proto_goTypes = nil
-	file_trading_proto_depIdxs = nil
+	File_proto_trading_proto = out.File
+	file_proto_trading_proto_goTypes = nil
+	file_proto_trading_proto_depIdxs = nil
 }

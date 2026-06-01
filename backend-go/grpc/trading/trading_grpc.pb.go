@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.2
 // - protoc             v7.35.0
-// source: trading.proto
+// source: proto/trading.proto
 
 package trading
 
@@ -154,5 +154,5 @@ var TradingService_ServiceDesc = grpc.ServiceDesc{
 			ClientStreams: true,
 		},
 	},
-	Metadata: "trading.proto",
+	Metadata: "proto/trading.proto",
 }

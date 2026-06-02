@@ -493,7 +493,7 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 		cb := c.OnOrderUpdate
 		c.mu.RUnlock()
 		if cb != nil {
-			cb(&OrderUpdate{
+			go cb(&OrderUpdate{
 				OrderId:     orderId,
 				Symbol:      symbol,
 				Side:        side,
@@ -639,7 +639,7 @@ func (c *BybitClient) PlaceOrderWithStopLoss(side string, symbol string, price f
 		cb := c.OnOrderUpdate
 		c.mu.RUnlock()
 		if cb != nil {
-			cb(&OrderUpdate{
+			go cb(&OrderUpdate{
 				OrderId:     orderId,
 				Symbol:      symbol,
 				Side:        side,

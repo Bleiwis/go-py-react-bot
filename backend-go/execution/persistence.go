@@ -3,7 +3,10 @@ package execution
 import (
 	"encoding/json"
 	"os"
+	"sync"
 )
+
+var persistenceMu sync.Mutex
 
 // GlobalConfig holds system-wide settings.
 type GlobalConfig struct {
@@ -30,6 +33,9 @@ type SavedState struct {
 
 // SaveBackendState serializes and saves the state to a JSON file.
 func SaveBackendState(filePath string, state *SavedState) error {
+	persistenceMu.Lock()
+	defer persistenceMu.Unlock()
+
 	bytes, err := json.MarshalIndent(state, "", "  ")
 	if err != nil {
 		return err
@@ -40,6 +46,9 @@ func SaveBackendState(filePath string, state *SavedState) error {
 // LoadBackendState reads and deserializes the state from a JSON file.
 // It handles both the old single-bot format and the new multi-bot format.
 func LoadBackendState(filePath string) (*SavedState, error) {
+	persistenceMu.Lock()
+	defer persistenceMu.Unlock()
+
 	if _, err := os.Stat(filePath); os.IsNotExist(err) {
 		return nil, nil
 	}

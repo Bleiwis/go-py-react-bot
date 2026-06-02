@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,11 +16,28 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// OrderUpdate holds normalized order information passed from WebSocket or simulator.
+type OrderUpdate struct {
+	OrderId     string
+	Symbol      string
+	Side        string
+	OrderType   string
+	Price       float64
+	Qty         float64
+	Status      string
+	CreatedTime int64
+}
+
 // PrivateOrderData matches the individual order updates inside Bybit V5 private order messages.
 type PrivateOrderData struct {
 	Symbol      string `json:"symbol"`
 	OrderId     string `json:"orderId"`
 	OrderStatus string `json:"orderStatus"`
+	Side        string `json:"side"`
+	OrderType   string `json:"orderType"`
+	Price       string `json:"price"`
+	Qty         string `json:"qty"`
+	CreatedTime string `json:"createdTime"`
 }
 
 // PrivateOrderMessage matches the JSON schema of Bybit V5 private WebSocket order topics.
@@ -36,11 +54,11 @@ type BybitPrivateWS struct {
 	conn          *websocket.Conn
 	mu            sync.Mutex
 	isStopped     bool
-	onOrderUpdate func(orderId string, status string, symbol string)
+	onOrderUpdate func(uo *OrderUpdate)
 }
 
 // NewBybitPrivateWS initializes a private WebSocket client.
-func NewBybitPrivateWS(apiKey, apiSecret string, baseURL string, onOrderUpdate func(orderId string, status string, symbol string)) *BybitPrivateWS {
+func NewBybitPrivateWS(apiKey, apiSecret string, baseURL string, onOrderUpdate func(uo *OrderUpdate)) *BybitPrivateWS {
 	// Map REST HTTP base URL to WebSocket base URL
 	wsURL := "wss://stream.bybit.com/v5/private"
 	if strings.Contains(baseURL, "testnet") || strings.Contains(baseURL, "demo") {
@@ -199,7 +217,26 @@ func (ws *BybitPrivateWS) readLoop() {
 		if orderMsg.Topic == "order" {
 			for _, o := range orderMsg.Data {
 				if ws.onOrderUpdate != nil {
-					ws.onOrderUpdate(o.OrderId, o.OrderStatus, o.Symbol)
+					price, _ := strconv.ParseFloat(o.Price, 64)
+					qty, _ := strconv.ParseFloat(o.Qty, 64)
+					var createdTime int64
+					if o.CreatedTime != "" {
+						createdTime, _ = strconv.ParseInt(o.CreatedTime, 10, 64)
+					}
+					if createdTime == 0 {
+						createdTime = time.Now().UnixMilli()
+					}
+
+					ws.onOrderUpdate(&OrderUpdate{
+						OrderId:     o.OrderId,
+						Symbol:      o.Symbol,
+						Side:        o.Side,
+						OrderType:   o.OrderType,
+						Price:       price,
+						Qty:         qty,
+						Status:      o.OrderStatus,
+						CreatedTime: createdTime,
+					})
 				}
 			}
 		}

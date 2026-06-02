@@ -109,7 +109,7 @@ type BybitClient struct {
 	isStopped     bool
 	capital       float64 // dynamic USDT capital target
 	privateWS     *BybitPrivateWS
-	OnOrderUpdate func(orderId string, status string, symbol string)
+	OnOrderUpdate func(uo *OrderUpdate)
 	mu            sync.RWMutex
 }
 
@@ -136,12 +136,12 @@ func NewBybitClient(apiKey, apiSecret string, book *lob.OrderBook, isSimulated b
 	}
 
 	if !isSimulated && apiKey != "" && apiSecret != "" {
-		client.privateWS = NewBybitPrivateWS(apiKey, apiSecret, baseURL, func(orderId string, status string, symbol string) {
+		client.privateWS = NewBybitPrivateWS(apiKey, apiSecret, baseURL, func(uo *OrderUpdate) {
 			client.mu.RLock()
 			cb := client.OnOrderUpdate
 			client.mu.RUnlock()
 			if cb != nil {
-				cb(orderId, status, symbol)
+				cb(uo)
 			}
 		})
 		client.privateWS.Start()
@@ -334,6 +334,91 @@ func (c *BybitClient) GetCapital() float64 {
 	return c.capital
 }
 
+// GetOpenOrders queries all active (open) orders for a symbol from Bybit.
+func (c *BybitClient) GetOpenOrders(symbol string) ([]*OrderUpdate, error) {
+	if c.isSimulated || c.apiKey == "" {
+		return nil, nil
+	}
+
+	endpoint := "/v5/order/realtime"
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	recvWindow := "5000"
+
+	queryString := fmt.Sprintf("category=spot&symbol=%s", symbol)
+	signature := c.GenerateSignature(timestamp, recvWindow, queryString)
+
+	req, _ := http.NewRequest("GET", c.baseURL+endpoint+"?"+queryString, nil)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
+	req.Header.Set("X-BAPI-SIGN", signature)
+	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
+	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var respJSON map[string]interface{}
+	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
+		return nil, err
+	}
+
+	retCode, _ := respJSON["retCode"].(float64)
+	if retCode != 0 {
+		return nil, fmt.Errorf("Bybit API error %d: %s", int(retCode), respJSON["retMsg"])
+	}
+
+	result, ok := respJSON["result"].(map[string]interface{})
+	if !ok {
+		return nil, nil
+	}
+	list, ok := result["list"].([]interface{})
+	if !ok {
+		return nil, nil
+	}
+
+	var updates []*OrderUpdate
+	for _, item := range list {
+		m, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		orderId, _ := m["orderId"].(string)
+		side, _ := m["side"].(string)
+		orderType, _ := m["orderType"].(string)
+		status, _ := m["orderStatus"].(string)
+		priceStr, _ := m["price"].(string)
+		qtyStr, _ := m["qty"].(string)
+		createdTimeStr, _ := m["createdTime"].(string)
+
+		price, _ := strconv.ParseFloat(priceStr, 64)
+		qty, _ := strconv.ParseFloat(qtyStr, 64)
+		var createdTime int64
+		if createdTimeStr != "" {
+			createdTime, _ = strconv.ParseInt(createdTimeStr, 10, 64)
+		}
+		if createdTime == 0 {
+			createdTime = time.Now().UnixMilli()
+		}
+
+		updates = append(updates, &OrderUpdate{
+			OrderId:     orderId,
+			Symbol:      symbol,
+			Side:        side,
+			OrderType:   orderType,
+			Price:       price,
+			Qty:         qty,
+			Status:      status,
+			CreatedTime: createdTime,
+		})
+	}
+	return updates, nil
+}
+
 // GenerateSignature generates the HMAC-SHA256 signature required by Bybit V5 API.
 func (c *BybitClient) GenerateSignature(timestamp, recvWindow, payload string) string {
 	val := timestamp + c.apiKey + recvWindow + payload
@@ -404,6 +489,21 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 	if c.isSimulated {
 		log.Printf("[SIMULATOR] Placed %s %s %s order @ %s (Qty: %s) [ID: %s]",
 			orderType, side, symbol, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64), strconv.FormatFloat(qty, 'f', qtyPrecision, 64), orderId)
+		c.mu.RLock()
+		cb := c.OnOrderUpdate
+		c.mu.RUnlock()
+		if cb != nil {
+			cb(&OrderUpdate{
+				OrderId:     orderId,
+				Symbol:      symbol,
+				Side:        side,
+				OrderType:   orderType,
+				Price:       adjustedPrice,
+				Qty:         qty,
+				Status:      "New",
+				CreatedTime: time.Now().UnixMilli(),
+			})
+		}
 		return orderId, adjustedPrice, qty, nil
 	}
 
@@ -434,6 +534,158 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 			"price":       strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64),
 			"timeInForce": "PostOnly", // strict maker
 		}
+	}
+
+	bodyBytes, _ := json.Marshal(reqBody)
+	signature := c.GenerateSignature(timestamp, recvWindow, string(bodyBytes))
+
+	req, _ := http.NewRequest("POST", c.baseURL+endpoint, bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
+	req.Header.Set("X-BAPI-SIGN", signature)
+	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
+	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0.0, 0.0, err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var respJSON map[string]interface{}
+	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
+		return "", 0.0, 0.0, err
+	}
+
+	retCode, _ := respJSON["retCode"].(float64)
+	if retCode != 0 {
+		return "", 0.0, 0.0, fmt.Errorf("Bybit API error %d: %s", int(retCode), respJSON["retMsg"])
+	}
+
+	result, ok := respJSON["result"].(map[string]interface{})
+	if !ok {
+		return "", 0.0, 0.0, fmt.Errorf("failed to parse order creation response")
+	}
+
+	apiOrderId, _ := result["orderId"].(string)
+	return apiOrderId, adjustedPrice, qty, nil
+}
+
+// PlaceOrderWithStopLoss sends a signed order creation request to Bybit with an attached native stop loss.
+func (c *BybitClient) PlaceOrderWithStopLoss(side string, symbol string, price float64, qty float64, orderType string, stopLoss float64) (string, float64, float64, error) {
+	if c.isStopped {
+		return "", 0.0, 0.0, fmt.Errorf("order execution blocked: bot is stopped (Emergency Stop Active)")
+	}
+
+	qtyPrecision, pricePrecision := c.GetSymbolPrecisions(symbol)
+	adjustedPrice := price
+
+	if orderType == "Limit" || orderType == "LIMIT" || orderType == "" {
+		// Strict Maker filter: Check if order crosses the spread
+		var isModified bool
+		var err error
+		adjustedPrice, isModified, err = c.enforceMakerFilter(symbol, side, price)
+		if err != nil {
+			return "", 0.0, 0.0, fmt.Errorf("Maker Filter rejection: %v", err)
+		}
+		if isModified {
+			log.Printf("⚠️ Maker Filter modified order price from %.4f to %.4f", price, adjustedPrice)
+		}
+
+		// Overwrite size dynamically if USDT capital target is specified
+		c.mu.RLock()
+		capUSDT := c.capital
+		c.mu.RUnlock()
+		if capUSDT > 0 && adjustedPrice > 0 {
+			qty = capUSDT / adjustedPrice
+			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
+			qty, _ = strconv.ParseFloat(qtyStr, 64)
+			log.Printf("🤖 Overriding order size to %s based on USDT Capital = %.2f @ price = %s", qtyStr, capUSDT, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64))
+		}
+	} else {
+		// For Market orders, estimate fill price from orderbook for telemetry/trailing stop
+		book := c.getBook(symbol)
+		if book != nil {
+			bids, asks := book.GetSnapshot(1)
+			if len(bids) > 0 && len(asks) > 0 {
+				if side == "BUY" || side == "Buy" {
+					adjustedPrice = asks[0].Price
+				} else {
+					adjustedPrice = bids[0].Price
+				}
+			}
+		}
+
+		// Overwrite size dynamically if USDT capital target is specified
+		c.mu.RLock()
+		capUSDT := c.capital
+		c.mu.RUnlock()
+		if capUSDT > 0 && adjustedPrice > 0 {
+			qty = capUSDT / adjustedPrice
+			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
+			qty, _ = strconv.ParseFloat(qtyStr, 64)
+			log.Printf("🤖 Overriding order size to %s based on USDT Capital = %.2f @ market price = %s", qtyStr, capUSDT, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64))
+		}
+	}
+
+	orderId := fmt.Sprintf("ord_%d", time.Now().UnixNano())
+
+	if c.isSimulated {
+		log.Printf("[SIMULATOR] Placed %s %s %s order @ %s (Qty: %s) with StopLoss: %.6f [ID: %s]",
+			orderType, side, symbol, strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64), strconv.FormatFloat(qty, 'f', qtyPrecision, 64), stopLoss, orderId)
+		c.mu.RLock()
+		cb := c.OnOrderUpdate
+		c.mu.RUnlock()
+		if cb != nil {
+			cb(&OrderUpdate{
+				OrderId:     orderId,
+				Symbol:      symbol,
+				Side:        side,
+				OrderType:   orderType,
+				Price:       adjustedPrice,
+				Qty:         qty,
+				Status:      "New",
+				CreatedTime: time.Now().UnixMilli(),
+			})
+		}
+		return orderId, adjustedPrice, qty, nil
+	}
+
+	// Live API Execution
+	endpoint := "/v5/order/create"
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	recvWindow := "5000"
+
+	var reqBody map[string]interface{}
+	if orderType == "Market" || orderType == "MARKET" {
+		reqBody = map[string]interface{}{
+			"category":  "spot",
+			"symbol":    symbol,
+			"side":      side,
+			"orderType": "Market",
+			"qty":       strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+		}
+		if side == "BUY" || side == "Buy" {
+			reqBody["marketUnit"] = "baseCoin"
+		}
+	} else {
+		reqBody = map[string]interface{}{
+			"category":    "spot",
+			"symbol":      symbol,
+			"side":        side,
+			"orderType":   "Limit",
+			"qty":         strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+			"price":       strconv.FormatFloat(adjustedPrice, 'f', pricePrecision, 64),
+			"timeInForce": "PostOnly", // strict maker
+		}
+	}
+
+	if stopLoss > 0 {
+		reqBody["stopLoss"] = strconv.FormatFloat(stopLoss, 'f', pricePrecision, 64)
+		reqBody["slOrderType"] = "Market"
+		reqBody["slTriggerBy"] = "LastPrice"
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -724,12 +976,12 @@ func (c *BybitClient) SetSimulated(sim bool) {
 			c.privateWS = nil
 		}
 	} else if c.privateWS == nil && c.apiKey != "" && c.apiSecret != "" {
-		c.privateWS = NewBybitPrivateWS(c.apiKey, c.apiSecret, c.baseURL, func(orderId string, status string, symbol string) {
+		c.privateWS = NewBybitPrivateWS(c.apiKey, c.apiSecret, c.baseURL, func(uo *OrderUpdate) {
 			c.mu.RLock()
 			cb := c.OnOrderUpdate
 			c.mu.RUnlock()
 			if cb != nil {
-				cb(orderId, status, symbol)
+				cb(uo)
 			}
 		})
 		c.privateWS.Start()

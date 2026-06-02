@@ -250,7 +250,7 @@ func StartServer(hub *WebHub, botMgr *botmanager.BotManager, staticPath string) 
 
 	// GET /api/bots — List all bots
 	// POST /api/bots — Add a new bot
-	http.HandleFunc("/api/bots", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/api/bots/", func(w http.ResponseWriter, r *http.Request) {
 		// Check if this is a sub-path request like /api/bots/BTCUSDT/...
 		subPath := strings.TrimPrefix(r.URL.Path, "/api/bots")
 		if subPath != "" && subPath != "/" {

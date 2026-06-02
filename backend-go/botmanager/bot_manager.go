@@ -26,22 +26,23 @@ type BotInstance struct {
 
 // BotTelemetry holds the per-bot telemetry snapshot for WebSocket broadcast.
 type BotTelemetry struct {
-	Bids           [][2]float64 `json:"bids"`
-	Asks           [][2]float64 `json:"asks"`
-	Symbol         string       `json:"symbol"`
-	IsActive       bool         `json:"isActive"`
-	HasPosition    bool         `json:"hasPosition"`
-	PositionSide   string       `json:"positionSide"`
-	PositionEntry  float64      `json:"positionEntry"`
-	PositionQty    float64      `json:"positionQty"`
-	TPPrice        float64      `json:"tpPrice"`
-	PeakPrice      float64      `json:"peakPrice"`
-	Capital        float64      `json:"capital"`
-	WallSensitivity float64     `json:"wallSensitivity"`
-	StdThreshold   float64      `json:"stdThreshold"`
-	RiskThreshold  float64      `json:"riskThreshold"`
-	SupportWall    float64      `json:"supportWall"`
-	ResistanceWall float64      `json:"resistanceWall"`
+	Bids            [][2]float64           `json:"bids"`
+	Asks            [][2]float64           `json:"asks"`
+	Symbol          string                 `json:"symbol"`
+	IsActive        bool                   `json:"isActive"`
+	HasPosition     bool                   `json:"hasPosition"`
+	PositionSide    string                 `json:"positionSide"`
+	PositionEntry   float64                `json:"positionEntry"`
+	PositionQty     float64                `json:"positionQty"`
+	TPPrice         float64                `json:"tpPrice"`
+	PeakPrice       float64                `json:"peakPrice"`
+	Capital         float64                `json:"capital"`
+	WallSensitivity float64                `json:"wallSensitivity"`
+	StdThreshold    float64                `json:"stdThreshold"`
+	RiskThreshold   float64                `json:"riskThreshold"`
+	SupportWall     float64                `json:"supportWall"`
+	ResistanceWall  float64                `json:"resistanceWall"`
+	Orders          []*execution.OpenOrder `json:"orders"`
 }
 
 // BotManager orchestrates multiple BotInstance pipelines.
@@ -326,6 +327,7 @@ func (bm *BotManager) GetAllTelemetry() map[string]*BotTelemetry {
 			RiskThreshold:   bot.Config.RiskThreshold,
 			SupportWall:     sWall,
 			ResistanceWall:  rWall,
+			Orders:          bot.TrailingMgr.GetActiveOrders(),
 		}
 		bot.mu.RUnlock()
 	}

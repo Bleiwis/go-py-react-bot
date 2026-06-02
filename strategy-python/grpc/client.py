@@ -245,6 +245,18 @@ class TradingClient:
                         logger.info(
                             f"Fill event received | Order={fill.order_id} {fill.side} {fill.quantity:.4f} {fill.symbol} @ {fill.price:.6f}"
                         )
+                        # Sync Python state with Go order updates
+                        side_upper = fill.side.upper()
+                        if side_upper == "BUY":
+                            self.in_position = True
+                            self.active_position_side = "BUY"
+                            self.active_position_qty = fill.quantity
+                            self.save_state()
+                        elif side_upper == "SELL":
+                            self.in_position = False
+                            self.active_position_side = None
+                            self.active_position_qty = 0.0
+                            self.save_state()
                         continue
                     elif event.HasField("eof"):
                         logger.info("EOF event received from backend stream")

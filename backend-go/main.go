@@ -81,10 +81,10 @@ func main() {
 	botMgr := botmanager.NewBotManager(bybitClient, useTestnet)
 	defer botMgr.Shutdown()
 
-	bybitClient.OnOrderUpdate = func(orderId string, status string, symbol string) {
-		bot := botMgr.GetBot(symbol)
+	bybitClient.OnOrderUpdate = func(uo *exchange.OrderUpdate) {
+		bot := botMgr.GetBot(uo.Symbol)
 		if bot != nil {
-			bot.TrailingMgr.UpdateTrailStatus(orderId, status)
+			bot.TrailingMgr.ProcessOrderUpdate(uo)
 		}
 	}
 

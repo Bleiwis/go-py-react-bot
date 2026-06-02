@@ -241,7 +241,7 @@ export const useBotStore = create((set, get) => ({
         asks,
         priceSeries,
         trades,
-        orders: existing.orders,
+        orders: Array.isArray(botData.orders) ? botData.orders : existing.orders,
         position: nextPosition,
         realizedPnl,
         unrealizedPnl,

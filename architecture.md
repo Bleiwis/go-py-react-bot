@@ -43,7 +43,7 @@ graph TD
 ### Communication Interfaces
 
 1. **Bybit Public WS & REST**: Dynamic JSON streaming of orderbook depth (levels 1 to 200, configurable via `ORDERBOOK_DEPTH` env var). Historical klines are fetched by the React UI directly via public REST. The connector (`BybitConnector`) manages auto-reconnection with a 5s backoff.
-2. **Go-Python gRPC (Port 50051)**: High-speed, low-overhead bidirectional stream transmitting structured LOB snapshots at **200 Hz** (5ms ticker) and receiving trade execution signals via unary RPC. Max message size: **150 MB**. Protocol defined in [`trading.proto`](file:///Users/lewisbernal/Documents/develop/personal/go-py-react-bot/proto/trading.proto).
+2. **Go-Python Hybrid IPC (Port 50051 & Shared Memory)**: High-speed, ultra-low-latency data transfer. Go streams lightweight `MarketEvent` tick messages (containing empty `Bids` and `Asks`) over gRPC to Python to notify of new ticks. Upon receiving the tick, Python accesses the full, heavy Limit Order Book snapshots (up to 200 depth) directly from a memory-mapped file (`ob_shm_<SYMBOL>.dat`) using `np.frombuffer` views (zero-copy). Unary gRPC RPCs are still used for trade execution signals. Protocol defined in [`trading.proto`](file:///Users/lewisbernal/Documents/develop/personal/go-py-react-bot/proto/trading.proto).
 3. **Go-React WebSocket (Port 8080)**: Telemetry stream at **10 Hz** (100ms ticker) for real-time order book plotting, active positions, resource metrics, logs, active exchange orders, wall detection levels, and fill events.
 4. **Go-React REST API (Port 8080)**: Full CRUD endpoints for bot management, global config, manual orders, balance queries, symbols list, and backtest summaries.
 5. **Bybit Private WS & REST**: Authenticated HMAC-SHA256 connection. Upon startup, Go performs REST queries to initialize open orders. After start, Go streams execution reports (order filled, cancelled, created) in real-time via `wss://stream-testnet.bybit.com/v5/private` (or mainnet equivalent). Reconnects automatically with 5s backoff.
@@ -71,6 +71,7 @@ type BotInstance struct {
 	TrailingMgr *execution.TrailingManager
 	Config      BotConfig
 	Cmd         *exec.Cmd
+	Shm         *lob.ShmWriter
 	mu          sync.RWMutex
 }
 ```
@@ -183,8 +184,8 @@ func (ob *OrderBook) Update(bids [][]string, asks [][]string, isSnapshot bool) {
     ob.mu.Lock()
     defer ob.mu.Unlock()
     if isSnapshot {
-        ob.bids = make(map[float64]float64)
-        ob.asks = make(map[float64]float64)
+        clear(ob.bids)
+        clear(ob.asks)
     }
     for _, bid := range bids {
         price, _ := strconv.ParseFloat(bid[0], 64)
@@ -296,22 +297,41 @@ if !tm.client.IsSimulated() && trail.TPOrderId != "" && trail.TPOrderId != "repl
     go func(t *TrailState, oldId string, nTP float64, nSL float64, pId string) {
         _ = tm.client.CancelOrder(t.Symbol, oldId)
         newId, placedP, _, err := tm.client.PlaceOrderWithStopLoss("SELL", t.Symbol, nTP, t.Qty, "Limit", nSL)
-        // ... update trail state atomically
+        
+        tm.mu.Lock()
+        defer tm.mu.Unlock()
+        if currentTrail, exists := tm.activeTrails[pId]; exists {
+            if err == nil {
+                currentTrail.TPOrderId = newId
+                currentTrail.TPPrice = placedP
+            } else {
+                currentTrail.TPOrderId = oldId // restore
+            }
+        } else {
+            // Trail was deleted (emergency exit occurred). Clean up the orphaned newly created order.
+            if err == nil {
+                go tm.client.CancelOrder(t.Symbol, newId)
+            }
+        }
     }(trail, oldOrderId, newTP, newSL, parentId)
 }
 ```
 
-4. **FSM Execution Loop**: Go runs a goroutine checking the live best bid (for Longs) and best ask (for Shorts) against both a trailing SL (`PeakPrice - offset`) and a hard SL (`EntryPrice * (1 - slPct/100)`) every **200ms**. If either is crossed, Go cancels the resting TP order and exits with a market order:
+4. **FSM Execution Loop**: Go runs a goroutine checking the live best bid (for Longs) and best ask (for Shorts) against both a trailing SL (`PeakPrice - offset`) and a hard SL (`EntryPrice * (1 - slPct/100)`) every **200ms**. If either is crossed, Go cancels the resting TP order and exits with a market order. To avoid race conditions while replacing orders, the emergency exit order is always executed, and any new/orphaned replacement orders are cleaned up dynamically:
 
 ```go
 trailingSL := trail.PeakPrice - trail.Offset
 hardSL := trail.EntryPrice * (1.0 - tm.slPct/100.0)
 if midPrice <= trailingSL || midPrice <= hardSL {
     // Cancel resting TP and emergency market exit
-    go func(sym string, oldId string, qty float64) {
-        _ = tm.client.CancelOrder(sym, oldId)
-        _, _ = tm.client.PlaceEmergencyStopMarket(sym, "SELL", qty)
-    }(trail.Symbol, trail.TPOrderId, trail.Qty)
+    if !tm.client.IsSimulated() {
+        go func(sym string, oldId string, qty float64) {
+            if oldId != "" && oldId != "replacing..." {
+                _ = tm.client.CancelOrder(sym, oldId)
+            }
+            _, _ = tm.client.PlaceEmergencyStopMarket(sym, "SELL", qty)
+        }(trail.Symbol, trail.TPOrderId, trail.Qty)
+    }
     delete(tm.activeTrails, parentId)
 }
 ```
@@ -371,17 +391,16 @@ To maintain a bounded memory profile, the `ProcessOrderUpdate` function prunes t
 
 The Python strategy client ([`client.py`](file:///Users/lewisbernal/Documents/develop/personal/go-py-react-bot/strategy-python/grpc/client.py)) implements a sophisticated signal engine with multiple risk layers:
 
-#### 1. gRPC Bidirectional Stream
-The client establishes a bidi stream with `StreamMarketData`. The request side sends periodic heartbeats with `timestamp_ns` for latency measurement, while the response side delivers `MarketEvent` messages containing LOB deltas, fill events, EOF markers, and config updates:
+#### 1. Hybrid Shared Memory + gRPC Stream
+The client maps the symbol's `ob_shm_<SYMBOL>.dat` file at startup using Python's native `mmap` module, and connects to the gRPC bidirectional stream `StreamMarketData`. When Go sends a lightweight tick event over gRPC, the Python client wakes up and uses `np.frombuffer` to instantly parse the raw price/quantity arrays from the memory-mapped file with zero-copy. This eliminates HTTP/2 and Protobuf decoding overhead:
 
 ```python
-def request_iter():
-    yield trading_pb2.MarketDataRequest(symbol=symbol, timestamp_ns=time.time_ns())
-    while self.running:
-        time.sleep(1.0)
-        yield trading_pb2.MarketDataRequest(symbol="", timestamp_ns=time.time_ns())
-
-stream = self.stub.StreamMarketData(request_iter())
+# Reconstruct arrays directly from mapped memory offsets
+level_dtype = np.dtype([('price', 'f8'), ('quantity', 'f8')])
+bids_count = np.frombuffer(shm_mem, dtype=np.int32, count=1, offset=16)[0]
+bids_data = np.frombuffer(shm_mem, dtype=level_dtype, count=int(bids_count), offset=24)
+bids_prices = bids_data['price'].copy()
+bids_qtys = bids_data['quantity'].copy()
 ```
 
 #### 2. Numba JIT-Accelerated Analysis
@@ -496,31 +515,25 @@ backoff = min(max_backoff, backoff * 2.0) + random.uniform(0, 0.5)
 
 ---
 
-### G. Technical Analysis Indicators & Recommendation Engine (26 Indicators)
-Technical recommendations are computed locally inside the user's browser within [TradingViewChart.jsx](file:///Users/lewisbernal/Documents/develop/personal/go-py-react-bot/frontend/src/components/TradingViewChart.jsx). The client uses the historical and live-merged candle data to calculate a total of **26 technical analysis indicators** (EMA, SMA, RSI, MACD, Stochastic, CCI, ADX, Momentum, Ichimoku, Bollinger Bands, and Pivot points).
+### G. Asynchronous Technical Analysis Recommendation Engine (26 Indicators)
+Technical recommendations are computed in the user's browser, offloaded from React's main thread to a dedicated background **Web Worker** ([`ta.worker.js`](file:///Users/lewisbernal/Documents/develop/personal/go-py-react-bot/frontend/src/workers/ta.worker.js)). This prevents blocking the browser's Event Loop at high tick rates (10 Hz).
 
-These indicators are parsed to return Sell, Neutral, and Buy recommendation scores, which are rendered using three SVG gauges (Oscillators, Moving Averages, and a Summary consensus panel):
+Every time the chart component receives new candle data, it posts the data to the worker. The worker computes the consensus scores of **26 indicators** (EMA, SMA, RSI, MACD, Stochastic, CCI, ADX, Momentum, Ichimoku, VWMA, etc.) and posts the summary back to React state:
 
 ```javascript
-// Local Technical Analysis Indicators in TradingViewChart.jsx
-const indicators = useMemo(() => {
-  if (candleData.length < 20) {
-    return {
-      oscillators: { buy: 0, sell: 0, neutral: 1 },
-      movingAverages: { buy: 0, sell: 0, neutral: 1 },
-      summary: { buy: 0, sell: 0, neutral: 2 }
-    };
+// Post updates to Web Worker
+useEffect(() => {
+  if (workerRef.current && candleData.length > 0) {
+    workerRef.current.postMessage({ candleData });
   }
-  const closes = candleData.map(c => c.close);
-  const ema9 = calculateEMA(closes, 9);
-  const ema21 = calculateEMA(closes, 21);
-  // ... (Full calculations for all 26 indicators)
-  return {
-    oscillators: { buy: oscBuy, sell: oscSell, neutral: oscNeutral },
-    movingAverages: { buy: maBuy, sell: maSell, neutral: maNeutral },
-    summary: { buy: oscBuy + maBuy, sell: oscSell + maSell, neutral: oscNeutral + maNeutral }
-  };
 }, [candleData]);
+
+// Worker handles messages and computes recommendation scores asynchronously
+self.onmessage = (e) => {
+  const { candleData } = e.data;
+  // ... (Calculates 26 indicator scores)
+  self.postMessage({ oscillators, movingAverages, summary });
+};
 ```
 
 ---

@@ -334,6 +334,12 @@ func (tm *TrailingManager) runLoop() {
 									log.Printf("[STATE MACHINE] Failed to place replacement trailing order: %v", err)
 									currentTrail.TPOrderId = oldId // restore
 								}
+							} else {
+								// Trail was deleted (emergency exit triggered). Clean up the orphaned newly created order.
+								if err == nil {
+									log.Printf("[STATE MACHINE] Trail was deleted during replacement. Canceling orphaned order %s.", newId)
+									go tm.client.CancelOrder(t.Symbol, newId)
+								}
 							}
 						}(trail, oldOrderId, newTP, newSL, parentId)
 					}
@@ -346,14 +352,16 @@ func (tm *TrailingManager) runLoop() {
 					log.Printf("[STATE MACHINE] 🚨 Long Exit Triggered! MidPrice %.6f (TrailingSL: %.6f, HardSL: %.6f, Peak: %.6f). Exiting.",
 						midPrice, trailingSL, hardSL, trail.PeakPrice)
 
-					if !tm.client.IsSimulated() && trail.TPOrderId != "" && trail.TPOrderId != "replacing..." {
+					if !tm.client.IsSimulated() {
 						go func(sym string, oldId string, qty float64) {
-							_ = tm.client.CancelOrder(sym, oldId)
+							if oldId != "" && oldId != "replacing..." {
+								_ = tm.client.CancelOrder(sym, oldId)
+							}
 							_, _ = tm.client.PlaceEmergencyStopMarket(sym, "SELL", qty)
 						}(trail.Symbol, trail.TPOrderId, trail.Qty)
 					}
 
-					if tm.client.IsSimulated() && trail.TPOrderId != "" {
+					if tm.client.IsSimulated() && trail.TPOrderId != "" && trail.TPOrderId != "replacing..." {
 						if ord, exists := tm.activeOrders[trail.TPOrderId]; exists {
 							ord.Status = "Filled"
 						}
@@ -397,6 +405,12 @@ func (tm *TrailingManager) runLoop() {
 									log.Printf("[STATE MACHINE] Failed to place replacement trailing order: %v", err)
 									currentTrail.TPOrderId = oldId // restore
 								}
+							} else {
+								// Trail was deleted (emergency exit triggered). Clean up the orphaned newly created order.
+								if err == nil {
+									log.Printf("[STATE MACHINE] Trail was deleted during replacement. Canceling orphaned order %s.", newId)
+									go tm.client.CancelOrder(t.Symbol, newId)
+								}
 							}
 						}(trail, oldOrderId, newTP, newSL, parentId)
 					}
@@ -408,14 +422,16 @@ func (tm *TrailingManager) runLoop() {
 					log.Printf("[STATE MACHINE] 🚨 Short Exit Triggered! MidPrice %.6f (TrailingSL: %.6f, HardSL: %.6f, Peak: %.6f). Exiting.",
 						midPrice, trailingSL, hardSL, trail.PeakPrice)
 
-					if !tm.client.IsSimulated() && trail.TPOrderId != "" && trail.TPOrderId != "replacing..." {
+					if !tm.client.IsSimulated() {
 						go func(sym string, oldId string, qty float64) {
-							_ = tm.client.CancelOrder(sym, oldId)
+							if oldId != "" && oldId != "replacing..." {
+								_ = tm.client.CancelOrder(sym, oldId)
+							}
 							_, _ = tm.client.PlaceEmergencyStopMarket(sym, "BUY", qty)
 						}(trail.Symbol, trail.TPOrderId, trail.Qty)
 					}
 
-					if tm.client.IsSimulated() && trail.TPOrderId != "" {
+					if tm.client.IsSimulated() && trail.TPOrderId != "" && trail.TPOrderId != "replacing..." {
 						if ord, exists := tm.activeOrders[trail.TPOrderId]; exists {
 							ord.Status = "Filled"
 						}

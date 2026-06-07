@@ -31,8 +31,8 @@ func (ob *OrderBook) Update(bids [][]string, asks [][]string, isSnapshot bool) {
 	defer ob.mu.Unlock()
 
 	if isSnapshot {
-		ob.bids = make(map[float64]float64)
-		ob.asks = make(map[float64]float64)
+		clear(ob.bids)
+		clear(ob.asks)
 	}
 
 	// Update Bids
@@ -123,7 +123,60 @@ func (ob *OrderBook) Reset(symbol string) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	ob.Symbol = symbol
-	ob.bids = make(map[float64]float64)
-	ob.asks = make(map[float64]float64)
+	clear(ob.bids)
+	clear(ob.asks)
 }
+
+// GetShmSnapshot returns the top N bids (sorted descending) and asks (sorted ascending) as ShmLimitLevel elements.
+func (ob *OrderBook) GetShmSnapshot(depth int) ([]ShmLimitLevel, []ShmLimitLevel) {
+	ob.mu.RLock()
+	defer ob.mu.RUnlock()
+
+	// Extract and sort Bid prices (highest to lowest)
+	bidPrices := make([]float64, 0, len(ob.bids))
+	for p := range ob.bids {
+		bidPrices = append(bidPrices, p)
+	}
+	sort.Slice(bidPrices, func(i, j int) bool {
+		return bidPrices[i] > bidPrices[j]
+	})
+
+	// Extract and sort Ask prices (lowest to highest)
+	askPrices := make([]float64, 0, len(ob.asks))
+	for p := range ob.asks {
+		askPrices = append(askPrices, p)
+	}
+	sort.Float64s(askPrices)
+
+	// Build the Bid slices up to target depth
+	nBids := depth
+	if len(bidPrices) < nBids {
+		nBids = len(bidPrices)
+	}
+	shmBids := make([]ShmLimitLevel, nBids)
+	for i := 0; i < nBids; i++ {
+		p := bidPrices[i]
+		shmBids[i] = ShmLimitLevel{
+			Price:    p,
+			Quantity: ob.bids[p],
+		}
+	}
+
+	// Build the Ask slices up to target depth
+	nAsks := depth
+	if len(askPrices) < nAsks {
+		nAsks = len(askPrices)
+	}
+	shmAsks := make([]ShmLimitLevel, nAsks)
+	for i := 0; i < nAsks; i++ {
+		p := askPrices[i]
+		shmAsks[i] = ShmLimitLevel{
+			Price:    p,
+			Quantity: ob.asks[p],
+		}
+	}
+
+	return shmBids, shmAsks
+}
+
 

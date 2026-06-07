@@ -177,18 +177,23 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 					depthVal = parsed
 				}
 			}
-			bids, asks := bot.Book.GetSnapshot(depthVal) // Dynamic levels for strategy analysis
+			shmBids, shmAsks := bot.Book.GetShmSnapshot(depthVal)
 
 			// Wait until WebSocket ingests data from exchange
-			if len(bids) == 0 || len(asks) == 0 {
+			if len(shmBids) == 0 || len(shmAsks) == 0 {
 				continue
+			}
+
+			tsNs := uint64(time.Now().UnixNano())
+			if bot.Shm != nil {
+				bot.Shm.Write(seq, tsNs, shmBids, shmAsks)
 			}
 
 			delta := &pb.OrderBookDelta{
 				Symbol:         targetSymbol,
-				TimestampNs:    uint64(time.Now().UnixNano()),
-				Bids:           bids,
-				Asks:           asks,
+				TimestampNs:    tsNs,
+				Bids:           nil,
+				Asks:           nil,
 				SequenceNumber: seq,
 			}
 
@@ -201,7 +206,7 @@ func (s *Server) StreamMarketData(stream pb.TradingService_StreamMarketDataServe
 
 			if seq%500 == 0 {
 				log.Printf("Dispatched %d live LOB updates for %s. Best Bid=%.2f, Best Ask=%.2f",
-					seq, targetSymbol, bids[0].Price, asks[0].Price)
+					seq, targetSymbol, shmBids[0].Price, shmAsks[0].Price)
 			}
 		}
 	}

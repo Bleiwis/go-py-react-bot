@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"time"
 
 	"github.com/lewisbernal/trading-bot/backend-go/exchange"
 	"github.com/lewisbernal/trading-bot/backend-go/execution"
@@ -21,6 +22,7 @@ type BotInstance struct {
 	TrailingMgr *execution.TrailingManager
 	Config      BotConfig
 	Cmd         *exec.Cmd
+	Shm         *lob.ShmWriter
 	mu          sync.RWMutex
 }
 
@@ -88,12 +90,18 @@ func (bm *BotManager) AddBot(symbol string, config BotConfig) error {
 	trailingMgr.Start()
 	go connector.Start()
 
+	shm, err := lob.NewShmWriter(symbol)
+	if err != nil {
+		log.Printf("[BotManager] Failed to create ShmWriter for %s: %v", symbol, err)
+	}
+
 	bot := &BotInstance{
 		Symbol:      symbol,
 		Book:        book,
 		Connector:   connector,
 		TrailingMgr: trailingMgr,
 		Config:      config,
+		Shm:         shm,
 	}
 
 	bm.bots[symbol] = bot
@@ -109,7 +117,12 @@ func (bm *BotManager) AddBot(symbol string, config BotConfig) error {
 		cmd.Env = append(cmd.Env, "ENTRY_OFFSET_PCT="+entryOffset)
 	}
 
-	logFile, err := os.Create("../python_" + symbol + ".log")
+	if err := os.MkdirAll("../log", 0755); err != nil {
+		log.Printf("[BotManager] Failed to create log directory: %v", err)
+	}
+
+	dateStr := time.Now().Format("2006-01-02")
+	logFile, err := os.Create(fmt.Sprintf("../log/python_%s_%s.log", symbol, dateStr))
 	if err == nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
@@ -168,6 +181,10 @@ func (bm *BotManager) RemoveBot(symbol string) error {
 	if bot.Cmd != nil && bot.Cmd.Process != nil {
 		log.Printf("[BotManager] Killing Python client for %s (PID: %d)", symbol, bot.Cmd.Process.Pid)
 		_ = bot.Cmd.Process.Kill()
+	}
+
+	if bot.Shm != nil {
+		bot.Shm.Close()
 	}
 
 	delete(bm.bots, symbol)
@@ -423,6 +440,9 @@ func (bm *BotManager) Shutdown() {
 		if bot.Cmd != nil && bot.Cmd.Process != nil {
 			log.Printf("[BotManager] Shutting down: killing Python client for %s (PID: %d)", bot.Symbol, bot.Cmd.Process.Pid)
 			_ = bot.Cmd.Process.Kill()
+		}
+		if bot.Shm != nil {
+			bot.Shm.Close()
 		}
 	}
 }

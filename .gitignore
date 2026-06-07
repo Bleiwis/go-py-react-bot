@@ -2,6 +2,7 @@
 *.log
 go_backend.log
 python_client.log
+log/
 
 # Environment variables and API keys
 .env

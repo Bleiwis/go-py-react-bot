@@ -220,7 +220,26 @@ class TradingClient:
                 logger.warning("Parent process died (adopted by init/PID 1). Exiting strategy client.")
                 self.running = False
                 break
+
+            shm_file_path = f"../ob_shm_{symbol}.dat"
+            shm_file = None
+            shm_mem = None
+
+            # Wait for backing file to exist
+            for _ in range(30):
+                if os.path.exists(shm_file_path):
+                    break
+                time.sleep(0.1)
+
             try:
+                import mmap
+                try:
+                    shm_file = open(shm_file_path, "r+b")
+                    shm_mem = mmap.mmap(shm_file.fileno(), 0)
+                    logger.info(f"Memory mapped {shm_file_path} successfully.")
+                except Exception as e:
+                    logger.error(f"Failed to map shared memory file {shm_file_path}: {e}")
+
                 self._connect()
                 logger.info(f"Subscribing to MarketData stream for {symbol}...")
 
@@ -276,10 +295,23 @@ class TradingClient:
                         backoff = initial_backoff
                     
                     # Convert protocol buffers lists to fast numpy arrays
-                    bids_prices = np.array([b.price for b in delta.bids], dtype=np.float64)
-                    bids_qtys = np.array([b.quantity for b in delta.bids], dtype=np.float64)
-                    asks_prices = np.array([a.price for a in delta.asks], dtype=np.float64)
-                    asks_qtys = np.array([a.quantity for a in delta.asks], dtype=np.float64)
+                    if shm_mem:
+                        level_dtype = np.dtype([('price', 'f8'), ('quantity', 'f8')])
+                        bids_count = np.frombuffer(shm_mem, dtype=np.int32, count=1, offset=16)[0]
+                        asks_count = np.frombuffer(shm_mem, dtype=np.int32, count=1, offset=20)[0]
+                        
+                        bids_data = np.frombuffer(shm_mem, dtype=level_dtype, count=int(bids_count), offset=24)
+                        asks_data = np.frombuffer(shm_mem, dtype=level_dtype, count=int(asks_count), offset=3224)
+                        
+                        bids_prices = bids_data['price'].copy()
+                        bids_qtys = bids_data['quantity'].copy()
+                        asks_prices = asks_data['price'].copy()
+                        asks_qtys = asks_data['quantity'].copy()
+                    else:
+                        bids_prices = np.array([b.price for b in delta.bids], dtype=np.float64)
+                        bids_qtys = np.array([b.quantity for b in delta.bids], dtype=np.float64)
+                        asks_prices = np.array([a.price for a in delta.asks], dtype=np.float64)
+                        asks_qtys = np.array([a.quantity for a in delta.asks], dtype=np.float64)
                     
                     if len(bids_prices) == 0 or len(asks_prices) == 0:
                         continue
@@ -472,6 +504,11 @@ class TradingClient:
                 if not self.running or os.getppid() == 1:
                     break
                 logger.error(f"Unexpected connection issue: {e}")
+            finally:
+                if shm_mem:
+                    shm_mem.close()
+                if shm_file:
+                    shm_file.close()
             
             # Backoff before reconnecting
             if os.getppid() == 1:

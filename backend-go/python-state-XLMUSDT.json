@@ -1,8 +1,8 @@
 {
-  "last_signal_time": 1780439012.3504891,
+  "last_signal_time": 1780686081.57618,
   "in_position": false,
-  "protecting_wall_price": 0.2184,
-  "protecting_wall_initial_qty": 197400.5,
-  "active_position_side": "BUY",
+  "protecting_wall_price": 0.1917,
+  "protecting_wall_initial_qty": 227468.8,
+  "active_position_side": "SELL",
   "active_position_qty": 0.0
 }

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
 	"time"
 
@@ -54,6 +55,23 @@ type BotManager struct {
 	client        *exchange.BybitClient
 	useTestnet    bool
 	OnStateChange func() // called when bot list or config changes
+}
+
+var (
+	telemetryDepthOnce  sync.Once
+	telemetryDepthValue int
+)
+
+func getTelemetryDepth() int {
+	telemetryDepthOnce.Do(func() {
+		telemetryDepthValue = 50
+		if raw := os.Getenv("TELEMETRY_DEPTH"); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				telemetryDepthValue = parsed
+			}
+		}
+	})
+	return telemetryDepthValue
 }
 
 // NewBotManager creates a new BotManager.
@@ -106,6 +124,23 @@ func (bm *BotManager) AddBot(symbol string, config BotConfig) error {
 
 	bm.bots[symbol] = bot
 	log.Printf("[BotManager] Added bot for %s (active=%t, capital=%.2f)", symbol, config.IsActive, config.Capital)
+
+	// Clean up stale Python state file if Go has no active trail for this symbol on startup
+	hasActiveTrail := false
+	for _, trail := range trailingMgr.GetActiveTrails() {
+		if trail.Symbol == symbol {
+			hasActiveTrail = true
+			break
+		}
+	}
+	if !hasActiveTrail {
+		stateFile := fmt.Sprintf("python-state-%s.json", symbol)
+		if err := os.Remove(stateFile); err == nil {
+			log.Printf("[BotManager] Stale Python state file %s deleted on startup to sync with Go", stateFile)
+		} else if !os.IsNotExist(err) {
+			log.Printf("[BotManager] Warning: could not delete state file %s: %v", stateFile, err)
+		}
+	}
 
 	// Spawn Python Client
 	cmd := exec.Command("../venv/bin/python3", "../strategy-python/grpc/client.py")
@@ -276,6 +311,7 @@ func (bm *BotManager) UpdateBotConfig(symbol string, config BotConfig) error {
 
 	bot.mu.Lock()
 	bot.Config = config
+	bot.TrailingMgr.SetStdThreshold(config.StdThreshold)
 	bot.mu.Unlock()
 
 	log.Printf("[BotManager] Updated config for %s: capital=%.2f, wallSens=%.2f, stdThresh=%.2f, active=%t",
@@ -292,10 +328,11 @@ func (bm *BotManager) GetAllTelemetry() map[string]*BotTelemetry {
 	defer bm.mu.RUnlock()
 
 	result := make(map[string]*BotTelemetry, len(bm.bots))
+	depth := getTelemetryDepth()
 
 	for sym, bot := range bm.bots {
 		bot.mu.RLock()
-		bids, asks := bot.Book.GetSnapshot(200)
+		bids, asks := bot.Book.GetSnapshot(depth)
 
 		formattedBids := make([][2]float64, len(bids))
 		for i, b := range bids {
@@ -379,13 +416,34 @@ func (bm *BotManager) GetAllTrailsMaps() map[string]map[string]execution.TrailSt
 }
 
 // EmergencyStopBot cancels all orders and closes all positions for a specific bot.
-func (bm *BotManager) EmergencyStopBot(symbol string) error {
+func (bm *BotManager) EmergencyStopBot(symbol string, reason string) error {
+	log.Printf(
+		"🚨 EMERGENCY STOP BOT CALLED FOR %s | Reason=%s | Method=EmergencyStopBot(symbol=%q, reason=%q)",
+		symbol,
+		reason,
+		symbol,
+		reason,
+	)
 	bm.mu.RLock()
 	bot, exists := bm.bots[symbol]
 	bm.mu.RUnlock()
 
 	if !exists {
 		return fmt.Errorf("bot for symbol %s not found", symbol)
+	}
+
+	if reason == "KILL_SWITCH" {
+		hasActiveTrailing := false
+		for _, trail := range bot.TrailingMgr.GetActiveTrails() {
+			if trail.TrailingActivated {
+				hasActiveTrailing = true
+				break
+			}
+		}
+		if !hasActiveTrailing {
+			log.Printf("[BotManager] Ignore KILL_SWITCH for %s because Trailing is not activated yet (still in WAIT_CONFIRMATION).", symbol)
+			return nil
+		}
 	}
 
 	bot.mu.Lock()
@@ -400,11 +458,15 @@ func (bm *BotManager) EmergencyStopBot(symbol string) error {
 	// Close positions
 	cleared := bot.TrailingMgr.ClearTrailsForSymbol(symbol)
 	for _, trail := range cleared {
+		if !trail.Filled {
+			log.Printf("[BotManager] Symbol=%s | Method=EmergencyStopBot | Pending entry order was not filled. Skipping market exit order.", symbol)
+			continue
+		}
 		escapeSide := "SELL"
 		if trail.Side == "SELL" {
 			escapeSide = "BUY"
 		}
-		log.Printf("[BotManager] 🚨 Emergency close %s position for %s (Qty: %.4f)", trail.Side, symbol, trail.Qty)
+		log.Printf("[EXIT] Symbol=%s Reason=%s | Method=EmergencyStopBot | Params=(symbol=%q, reason=%q) | Side=%s Qty=%.4f", symbol, reason, symbol, reason, trail.Side, trail.Qty)
 		_, err := bm.client.PlaceEmergencyStopMarket(trail.Symbol, escapeSide, trail.Qty)
 		if err != nil {
 			log.Printf("[BotManager] Emergency market order failed: %v", err)
@@ -428,7 +490,7 @@ func (bm *BotManager) EmergencyStopAll() {
 	bm.mu.RUnlock()
 
 	for _, sym := range symbols {
-		_ = bm.EmergencyStopBot(sym)
+		_ = bm.EmergencyStopBot(sym, "EMERGENCY_STOP_ALL")
 	}
 }
 

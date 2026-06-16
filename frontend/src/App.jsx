@@ -36,6 +36,7 @@ function App() {
   const addOrder = useBotStore((s) => s.addOrder);
   const addSystemLog = useBotStore((s) => s.addSystemLog);
   const applyManualSpotOrder = useBotStore((s) => s.applyManualSpotOrder);
+  const balances = useBotStore((s) => s.balances);
 
   // Derived state from selected bot
   const bids = bot?.bids || [];
@@ -179,9 +180,8 @@ function App() {
       });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       addSystemLog(`Order accepted: ${payload.side} ${payload.quantity} ${payload.symbol}`);
-    } catch {
-      addSystemLog('Order endpoint unavailable. Applied local paper execution fallback.');
-      applyManualSpotOrder(payload);
+    } catch (error) {
+      addSystemLog(`Order placement failed: ${String(error)}`);
     } finally {
       setOrderBusy(false);
     }
@@ -196,6 +196,13 @@ function App() {
         </div>
 
         <div className="topbar-metrics">
+          {balances && Object.keys(balances).length > 0 && (
+            <div className="status-chip" style={{ borderColor: 'rgba(34, 197, 94, 0.4)', background: 'rgba(34, 197, 94, 0.08)', color: '#4ade80', fontWeight: 'bold' }}>
+              💰 {Object.entries(balances)
+                .map(([coin, val]) => `${coin}: ${val.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+                .join(' | ')}
+            </div>
+          )}
           <div className="status-chip">
             <span className={`status-dot ${wsStatus === 'CONNECTED' ? 'ok' : 'bad'}`} />
             WS {wsStatus}
@@ -204,7 +211,6 @@ function App() {
           <div className="status-chip">Go-Py gRPC: {grpcLatencyMs} ms</div>
           <div className="status-chip">Go: {goCpu.toFixed(1)}% CPU | {goMem.toFixed(1)} MB</div>
           <div className="status-chip">Py: {pyCpu.toFixed(1)}% CPU | {pyMem.toFixed(1)} MB</div>
-          <div className="status-chip">Mode {isSimulated ? 'SIM' : 'LIVE'}</div>
           <div className="status-chip">Global {isStopped ? 'STOPPED' : 'RUNNING'}</div>
         </div>
       </header>
@@ -250,9 +256,6 @@ function App() {
               </div>
               <div className="controls-grid" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div style={{ display: 'flex', gap: 8 }}>
-                  <button style={{ flex: 1 }} className="soft-btn" onClick={() => updateGlobalConfig({ isSimulated: !isSimulated })}>
-                    {isSimulated ? 'Switch to LIVE' : 'Switch to SIM'}
-                  </button>
                   <button style={{ flex: 1 }} className={`soft-btn ${botIsActive ? '' : 'primary-btn'}`} onClick={toggleBotTrading}>
                     {botIsActive ? 'Pause Trading' : 'Enable Trading'}
                   </button>

@@ -61,7 +61,9 @@ type BybitPrivateWS struct {
 func NewBybitPrivateWS(apiKey, apiSecret string, baseURL string, onOrderUpdate func(uo *OrderUpdate)) *BybitPrivateWS {
 	// Map REST HTTP base URL to WebSocket base URL
 	wsURL := "wss://stream.bybit.com/v5/private"
-	if strings.Contains(baseURL, "testnet") || strings.Contains(baseURL, "demo") {
+	if strings.Contains(baseURL, "demo") {
+		wsURL = "wss://stream-demo.bybit.com/v5/private"
+	} else if strings.Contains(baseURL, "testnet") {
 		wsURL = "wss://stream-testnet.bybit.com/v5/private"
 	}
 
@@ -97,11 +99,39 @@ func (ws *BybitPrivateWS) Start() {
 				continue
 			}
 
+			go ws.pingLoop(ws.conn)
 			ws.readLoop()
 			log.Println("[PrivateWS] Connection lost. Reconnecting in 5s...")
 			time.Sleep(5 * time.Second)
 		}
 	}()
+}
+
+func (ws *BybitPrivateWS) pingLoop(conn *websocket.Conn) {
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			ws.mu.Lock()
+			if ws.conn != conn || ws.isStopped {
+				ws.mu.Unlock()
+				return
+			}
+			pingReq := map[string]interface{}{
+				"op": "ping",
+			}
+			pingBytes, _ := json.Marshal(pingReq)
+			err := conn.WriteMessage(websocket.TextMessage, pingBytes)
+			ws.mu.Unlock()
+
+			if err != nil {
+				log.Printf("[PrivateWS] Ping error: %v", err)
+				return
+			}
+		}
+	}
 }
 
 // Stop terminates the WS connection.

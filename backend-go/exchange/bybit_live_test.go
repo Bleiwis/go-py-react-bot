@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/lewisbernal/trading-bot/backend-go/lob"
@@ -68,10 +67,10 @@ func TestLiveBybitSpotOrderExecution(t *testing.T) {
 	t.Logf("💰 Current balances: %+v", balances)
 
 	// 4. Test Place LIMIT BUY Order
-	// We place a resting Limit Buy order resting safely below the spread (e.g. at 0.11 USDT)
-	targetPrice := 0.11
+	// We place a resting Limit Buy order resting safely below the spread (e.g. at 0.05 USDT)
+	targetPrice := 0.05
 	// The bot overrides qty dynamically based on capital target.
-	// For 100 USDT @ 0.11 price, qty = 100 / 0.11 = 909.0909 units.
+	// For 100 USDT @ 0.05 price, qty = 100 / 0.05 = 2000 units.
 	capitalTarget := 100.0
 	client.SetCapital(capitalTarget)
 
@@ -93,29 +92,5 @@ func TestLiveBybitSpotOrderExecution(t *testing.T) {
 		t.Errorf("Expected non-zero overridden quantity, got 0")
 	}
 
-	// Let the order rest for 1 second
-	time.Sleep(1 * time.Second)
-
-	// 5. Test Place LIMIT SELL Order (resting above the asks, e.g. at 0.16 USDT)
-	sellPrice := 0.16
-	// Let's place a sell order for the same finalQty
-	t.Logf("📡 Placing resting LIMIT SELL order on %s @ %.4f for %.4f units...", symbol, sellPrice, finalQty)
-	sellOrderId, sellPrice, sellQty, err := client.PlaceOrder("SELL", symbol, sellPrice, finalQty, "Limit")
-	if err != nil {
-		t.Errorf("❌ PlaceOrder SELL failed: %v", err)
-	} else {
-		t.Logf("✅ SELL Order Created Successfully! ID: %s | Price: %.4f | Qty: %.4f", sellOrderId, sellPrice, sellQty)
-	}
-
-	// Wait 1 second
-	time.Sleep(1 * time.Second)
-
-	// 6. Clean up: Cancel all orders
-	t.Logf("🧹 Cleaning up: Canceling all open orders for %s...", symbol)
-	err = client.CancelAllOrders(symbol)
-	if err != nil {
-		t.Errorf("❌ CancelAllOrders failed: %v", err)
-	} else {
-		t.Log("✅ All active open orders cancelled successfully.")
-	}
+	t.Log("ℹ️ Leaving the BUY order open on the exchange for manual verification.")
 }

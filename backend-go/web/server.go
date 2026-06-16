@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
@@ -25,6 +26,7 @@ type FillEventPayload struct {
 // MultiTelemetryPayload is the WebSocket payload containing all bots' telemetry.
 type MultiTelemetryPayload struct {
 	Bots            map[string]*botmanager.BotTelemetry `json:"bots"`
+	Balances        map[string]float64                  `json:"balances,omitempty"`
 	IsSimulated     bool                                `json:"isSimulated"`
 	IsStopped       bool                                `json:"isStopped"`
 	Logs            []string                            `json:"logs"`
@@ -41,8 +43,8 @@ type MultiTelemetryPayload struct {
 
 // ConfigUpdate holds the struct received from the UI to update global parameters.
 type ConfigUpdate struct {
-	IsSimulated *bool    `json:"isSimulated,omitempty"`
-	IsStopped   *bool    `json:"isStopped,omitempty"`
+	IsSimulated *bool `json:"isSimulated,omitempty"`
+	IsStopped   *bool `json:"isStopped,omitempty"`
 }
 
 // BotConfigUpdate holds the struct received from the UI to update per-bot parameters.
@@ -123,20 +125,18 @@ func (h *WebHub) Start() {
 // UpdateGlobalConfig applies global configuration changes.
 func (h *WebHub) UpdateGlobalConfig(isSimulated, isStopped bool) {
 	h.mu.Lock()
-	h.isSimulated = isSimulated
+	h.isSimulated = false
 	h.isStopped = isStopped
 	h.mu.Unlock()
 
 	if h.OnGlobalConfigChange != nil {
-		h.OnGlobalConfigChange(isSimulated, isStopped)
+		h.OnGlobalConfigChange(false, isStopped)
 	}
 }
 
 // GetIsSimulated returns the current simulation mode.
 func (h *WebHub) GetIsSimulated() bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.isSimulated
+	return false
 }
 
 // GetIsStopped returns the current stopped state.
@@ -157,26 +157,42 @@ func (h *WebHub) UpdateBacktestSummary(summary map[string]interface{}) {
 // BroadcastMulti sends multi-bot telemetry payload to all connected clients.
 func (h *WebHub) BroadcastMulti(payload *MultiTelemetryPayload) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	// Fill global settings
 	payload.IsSimulated = h.isSimulated
 	payload.IsStopped = h.isStopped
 	payload.BacktestDone = h.backtestDone
 	payload.BacktestSummary = h.backtestSummary
+
+	clients := make([]*websocket.Conn, 0, len(h.clients))
+	for client := range h.clients {
+		clients = append(clients, client)
+	}
+	h.mu.Unlock()
 
 	jsonBytes, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
 
-	for client := range h.clients {
+	var failed []*websocket.Conn
+	for _, client := range clients {
+		_ = client.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
 		err := client.WriteMessage(websocket.TextMessage, jsonBytes)
+		_ = client.SetWriteDeadline(time.Time{})
 		if err != nil {
 			log.Printf("WebSocket broadcast error: %v", err)
-			client.Close()
-			delete(h.clients, client)
+			failed = append(failed, client)
 		}
+	}
+
+	if len(failed) > 0 {
+		h.mu.Lock()
+		for _, client := range failed {
+			if _, ok := h.clients[client]; ok {
+				client.Close()
+				delete(h.clients, client)
+			}
+		}
+		h.mu.Unlock()
 	}
 }
 
@@ -458,7 +474,7 @@ func handleBotSubRoutes(w http.ResponseWriter, r *http.Request, subPath string, 
 
 	// POST /api/bots/BTCUSDT/stop — Emergency stop for this bot
 	case r.Method == http.MethodPost && action == "stop":
-		if err := botMgr.EmergencyStopBot(symbol); err != nil {
+		if err := botMgr.EmergencyStopBot(symbol, "UI_STOP"); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

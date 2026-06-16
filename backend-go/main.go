@@ -14,6 +14,9 @@ import (
 
 	"google.golang.org/grpc"
 
+	"path/filepath"
+	"regexp"
+
 	"github.com/joho/godotenv"
 	"github.com/lewisbernal/trading-bot/backend-go/botmanager"
 	"github.com/lewisbernal/trading-bot/backend-go/exchange"
@@ -22,6 +25,49 @@ import (
 	pb "github.com/lewisbernal/trading-bot/backend-go/grpc/trading"
 	"github.com/lewisbernal/trading-bot/backend-go/web"
 )
+
+var symbolRegex = regexp.MustCompile(`([A-Z]{2,10}USDT)`)
+
+type FilteredSymbolWriter struct{}
+
+func (w *FilteredSymbolWriter) Write(p []byte) (n int, err error) {
+	msg := string(p)
+	lower := strings.ToLower(msg)
+
+	isInteresting := strings.Contains(msg, "[EXIT]") ||
+		strings.Contains(msg, "🚨") ||
+		strings.Contains(lower, "emergency") ||
+		strings.Contains(lower, "kill") ||
+		strings.Contains(lower, "failed") ||
+		strings.Contains(lower, "error") ||
+		strings.Contains(lower, "exited") ||
+		strings.Contains(lower, "balance") ||
+		strings.Contains(lower, "started") ||
+		strings.Contains(lower, "successfully loaded") ||
+		strings.Contains(lower, "running in live")
+
+	if !isInteresting {
+		return len(p), nil
+	}
+
+	// Write to original standard output (which is redirected to go_backend_DATE.log by run_dev.sh)
+	_, _ = os.Stdout.Write(p)
+
+	// Extract symbol if present and log to a symbol-specific file
+	matches := symbolRegex.FindStringSubmatch(msg)
+	if len(matches) > 1 {
+		symbol := matches[1]
+		dateStr := time.Now().Format("2006-01-02")
+		_ = os.MkdirAll("../log", 0755)
+		symbolPath := filepath.Join("../log", "go_backend_"+symbol+"_"+dateStr+".log")
+		if f, err := os.OpenFile(symbolPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+			_, _ = f.Write(p)
+			_ = f.Close()
+		}
+	}
+
+	return len(p), nil
+}
 
 // Global logging buffer to pipe to Web UI
 var (
@@ -43,6 +89,8 @@ func LogEvent(format string, v ...interface{}) {
 }
 
 func main() {
+	log.SetOutput(&FilteredSymbolWriter{})
+
 	// Load environment variables from parent folder's .env file
 	if err := godotenv.Load("../.env"); err != nil {
 		LogEvent("Warning: .env file not found or failed to load: %v", err)
@@ -51,40 +99,38 @@ func main() {
 	}
 
 	defaultSymbol := "BTCUSDT"
-	dryRun := os.Getenv("DRY_RUN") == "true"
-	if dryRun {
-		defaultSymbol = "AVNTUSDT"
-	}
 
 	stateFilePath := "backend-state.json"
 
 	// Determine if private credentials are simulated
 	apiKey := os.Getenv("API_KEY")
 	apiSecret := os.Getenv("API_SECRET")
-	isSimulated := apiKey == "" || dryRun
+	isSimulated := false
 
 	// Initialize Bybit Private Execution Client (shared across all bots)
 	bybitClient := exchange.NewBybitClient(apiKey, apiSecret, nil, isSimulated)
 
-	if isSimulated {
-		if dryRun {
-			LogEvent("⚠️ RUNNING IN DRY RUN MODE (Historical LOB replayed locally)")
-		} else {
-			LogEvent("⚠️ RUNNING IN HIGH-FIDELITY SIMULATION MODE (Dummy or missing keys detected)")
-		}
+	LogEvent("🚀 RUNNING IN LIVE TRADING MODE (Bybit Connection)")
+	balances, err := bybitClient.GetSpotBalance()
+	if err == nil {
+		LogEvent("💰 Initial Balances: %+v", balances)
 	} else {
-		LogEvent("🚀 RUNNING IN LIVE TRADING MODE (Bybit Testnet)")
+		LogEvent("Warning: Failed to fetch initial balance: %v", err)
 	}
 
 	// Initialize BotManager
-	useTestnet := !isSimulated
-	botMgr := botmanager.NewBotManager(bybitClient, useTestnet)
+	botMgr := botmanager.NewBotManager(bybitClient, true)
 	defer botMgr.Shutdown()
+
+	var serverImpl *tradingServer.Server
 
 	bybitClient.OnOrderUpdate = func(uo *exchange.OrderUpdate) {
 		bot := botMgr.GetBot(uo.Symbol)
 		if bot != nil {
 			bot.TrailingMgr.ProcessOrderUpdate(uo)
+		}
+		if serverImpl != nil {
+			serverImpl.PushOrderUpdate(uo)
 		}
 	}
 
@@ -92,8 +138,6 @@ func main() {
 	webHub := web.NewWebHub()
 	webHub.BybitClient = bybitClient
 	webHub.Start()
-
-	var serverImpl *tradingServer.Server
 
 	// Save state helper
 	saveState := func() {
@@ -134,9 +178,34 @@ func main() {
 		}
 	}
 
+	// Coalesce frequent state changes so disk I/O never runs on hot paths.
+	stateSaveCh := make(chan struct{}, 1)
+	scheduleStateSave := func() {
+		select {
+		case stateSaveCh <- struct{}{}:
+		default:
+		}
+	}
+	go func() {
+		ticker := time.NewTicker(300 * time.Millisecond)
+		defer ticker.Stop()
+		pending := false
+		for {
+			select {
+			case <-stateSaveCh:
+				pending = true
+			case <-ticker.C:
+				if pending {
+					saveState()
+					pending = false
+				}
+			}
+		}
+	}()
+
 	// Wire up state saving to BotManager changes
 	botMgr.OnStateChange = func() {
-		saveState()
+		scheduleStateSave()
 	}
 
 	// Load persisted state and restore bots
@@ -146,13 +215,8 @@ func main() {
 	}
 
 	if savedState != nil && len(savedState.Bots) > 0 {
-		isSimulated = savedState.GlobalConfig.IsSimulated
-		if apiKey != "" && !dryRun {
-			// Only restore simulation flag if real credentials exist
-		} else {
-			isSimulated = true
-		}
-		bybitClient.SetSimulated(isSimulated)
+		isSimulated = false
+		bybitClient.SetSimulated(false)
 		bybitClient.SetStopped(savedState.GlobalConfig.IsStopped)
 
 		for sym, botState := range savedState.Bots {
@@ -174,10 +238,10 @@ func main() {
 			LogEvent("Restored bot: %s (active=%t, capital=%.2f)", sym, config.IsActive, config.Capital)
 		}
 
-		webHub.UpdateGlobalConfig(isSimulated, savedState.GlobalConfig.IsStopped)
+		webHub.UpdateGlobalConfig(false, savedState.GlobalConfig.IsStopped)
 	} else {
 		// No saved state — create default bot
-		bybitClient.SetSimulated(isSimulated)
+		bybitClient.SetSimulated(false)
 		defaultConfig := botmanager.DefaultBotConfig()
 		defaultConfig.IsActive = true // Default bot starts active
 		if err := botMgr.AddBot(defaultSymbol, defaultConfig); err != nil {
@@ -185,21 +249,21 @@ func main() {
 		} else {
 			LogEvent("Created default bot: %s", defaultSymbol)
 		}
-		webHub.UpdateGlobalConfig(isSimulated, false)
+		webHub.UpdateGlobalConfig(false, false)
 	}
 
 	// Hook global config changes from UI
 	webHub.OnGlobalConfigChange = func(sim bool, stop bool) {
-		bybitClient.SetSimulated(sim)
+		bybitClient.SetSimulated(false)
 		bybitClient.SetStopped(stop)
-		LogEvent("Global config updated: Simulated=%t, Stopped=%t", sim, stop)
+		LogEvent("Global config updated: Stopped=%t", stop)
 
 		if stop {
 			LogEvent("🚨🚨🚨 EMERGENCY KILL-SWITCH TRIGGERED FROM WEB PANEL!")
 			botMgr.EmergencyStopAll()
 		}
 
-		saveState()
+		scheduleStateSave()
 	}
 
 	// Hook per-bot config changes from UI
@@ -211,7 +275,7 @@ func main() {
 			serverImpl.PushConfigUpdate(symbol, config.WallSensitivity, config.StdThreshold)
 		}
 
-		saveState()
+		scheduleStateSave()
 	}
 
 	// Start Telemetry Broadcast Loop (Pipes live updates to dashboard)
@@ -220,12 +284,20 @@ func main() {
 		goPid := os.Getpid()
 		var goCpu, goMem, pyCpu, pyMem float64
 		var tickCount int
+		var cachedBalances map[string]float64
 
 		for range ticker.C {
 			tickCount++
-			if tickCount%10 == 0 { // Query process stats once per second
+			if tickCount%50 == 0 { // Query process stats every 5 seconds
 				goCpu, goMem = getProcessResourceUsage(goPid)
 				pyCpu, pyMem = getAggregatePythonResourceUsage()
+			}
+
+			// Query balance every 5 seconds (50 ticks) or on startup
+			if tickCount%50 == 0 || cachedBalances == nil {
+				if balances, err := bybitClient.GetSpotBalance(); err == nil {
+					cachedBalances = balances
+				}
 			}
 
 			// Collect all bot telemetry
@@ -255,6 +327,7 @@ func main() {
 
 			payload := &web.MultiTelemetryPayload{
 				Bots:           botTelemetry,
+				Balances:       cachedBalances,
 				Logs:           logsCopy,
 				BybitLatencyMs: bybitLat,
 				GrpcLatencyMs:  grpcLat,

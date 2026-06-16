@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -48,7 +49,8 @@ type BybitConnector struct {
 // NewBybitConnector creates a new Bybit WebSocket connector.
 func NewBybitConnector(symbol string, book *lob.OrderBook, useTestnet bool) *BybitConnector {
 	wsURL := "wss://stream.bybit.com/v5/public/spot"
-	if useTestnet {
+	baseURL := os.Getenv("BYBIT_BASE_URL")
+	if strings.Contains(baseURL, "testnet") {
 		wsURL = "wss://stream-testnet.bybit.com/v5/public/spot"
 	}
 	return &BybitConnector{
@@ -148,11 +150,10 @@ func (c *BybitConnector) Start() {
 			}
 
 			isSnapshot := bybitMsg.Type == "snapshot"
-			c.book.Update(bybitMsg.Data.Bids, bybitMsg.Data.Asks, isSnapshot)
+			c.book.Update(bybitMsg.Data.Bids, bybitMsg.Data.Asks, isSnapshot, bybitMsg.Data.Seq)
 		}
 
 		conn.Close()
 		time.Sleep(1 * time.Second)
 	}
 }
-

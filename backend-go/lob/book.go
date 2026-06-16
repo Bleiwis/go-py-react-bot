@@ -4,16 +4,20 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	pb "github.com/lewisbernal/trading-bot/backend-go/grpc/trading"
 )
 
 // OrderBook represents a Limit Order Book maintained in RAM.
 type OrderBook struct {
-	Symbol string
-	bids   map[float64]float64 // price -> quantity
-	asks   map[float64]float64 // price -> quantity
-	mu     sync.RWMutex
+	Symbol       string
+	bids         map[float64]float64 // price -> quantity
+	asks         map[float64]float64 // price -> quantity
+	seq          uint64
+	mu           sync.RWMutex
+	lastUpdateNs int64
 }
 
 // NewOrderBook initializes an empty OrderBook.
@@ -22,13 +26,18 @@ func NewOrderBook(symbol string) *OrderBook {
 		Symbol: symbol,
 		bids:   make(map[float64]float64),
 		asks:   make(map[float64]float64),
+		seq:    0,
 	}
 }
 
 // Update applies orderbook snapshot/delta price levels received from the exchange.
-func (ob *OrderBook) Update(bids [][]string, asks [][]string, isSnapshot bool) {
+func (ob *OrderBook) Update(bids [][]string, asks [][]string, isSnapshot bool, seqOpt ...uint64) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
+
+	if len(seqOpt) > 0 {
+		ob.seq = seqOpt[0]
+	}
 
 	if isSnapshot {
 		clear(ob.bids)
@@ -64,54 +73,70 @@ func (ob *OrderBook) Update(bids [][]string, asks [][]string, isSnapshot bool) {
 			ob.asks[price] = qty
 		}
 	}
+
+	atomic.StoreInt64(&ob.lastUpdateNs, time.Now().UnixNano())
+}
+
+// GetSequence returns the latest exchange sequence applied to the order book.
+func (ob *OrderBook) GetSequence() uint64 {
+	ob.mu.RLock()
+	defer ob.mu.RUnlock()
+	return ob.seq
 }
 
 // GetSnapshot returns the top N bids (sorted descending) and asks (sorted ascending) as pb.LimitLevel elements.
 func (ob *OrderBook) GetSnapshot(depth int) ([]*pb.LimitLevel, []*pb.LimitLevel) {
-	ob.mu.RLock()
-	defer ob.mu.RUnlock()
-
-	// Extract and sort Bid prices (highest to lowest)
-	bidPrices := make([]float64, 0, len(ob.bids))
-	for p := range ob.bids {
-		bidPrices = append(bidPrices, p)
+	type level struct {
+		price float64
+		qty   float64
 	}
-	sort.Slice(bidPrices, func(i, j int) bool {
-		return bidPrices[i] > bidPrices[j]
+
+	ob.mu.RLock()
+	bidLevels := make([]level, 0, len(ob.bids))
+	for p, q := range ob.bids {
+		bidLevels = append(bidLevels, level{price: p, qty: q})
+	}
+	askLevels := make([]level, 0, len(ob.asks))
+	for p, q := range ob.asks {
+		askLevels = append(askLevels, level{price: p, qty: q})
+	}
+	ob.mu.RUnlock()
+
+	// Sort Bid levels (highest to lowest)
+	sort.Slice(bidLevels, func(i, j int) bool {
+		return bidLevels[i].price > bidLevels[j].price
 	})
 
-	// Extract and sort Ask prices (lowest to highest)
-	askPrices := make([]float64, 0, len(ob.asks))
-	for p := range ob.asks {
-		askPrices = append(askPrices, p)
-	}
-	sort.Float64s(askPrices)
+	// Sort Ask levels (lowest to highest)
+	sort.Slice(askLevels, func(i, j int) bool {
+		return askLevels[i].price < askLevels[j].price
+	})
 
 	// Build the Bid slices up to target depth
 	nBids := depth
-	if len(bidPrices) < nBids {
-		nBids = len(bidPrices)
+	if len(bidLevels) < nBids {
+		nBids = len(bidLevels)
 	}
 	pbBids := make([]*pb.LimitLevel, nBids)
 	for i := 0; i < nBids; i++ {
-		p := bidPrices[i]
+		l := bidLevels[i]
 		pbBids[i] = &pb.LimitLevel{
-			Price:    p,
-			Quantity: ob.bids[p],
+			Price:    l.price,
+			Quantity: l.qty,
 		}
 	}
 
 	// Build the Ask slices up to target depth
 	nAsks := depth
-	if len(askPrices) < nAsks {
-		nAsks = len(askPrices)
+	if len(askLevels) < nAsks {
+		nAsks = len(askLevels)
 	}
 	pbAsks := make([]*pb.LimitLevel, nAsks)
 	for i := 0; i < nAsks; i++ {
-		p := askPrices[i]
+		l := askLevels[i]
 		pbAsks[i] = &pb.LimitLevel{
-			Price:    p,
-			Quantity: ob.asks[p],
+			Price:    l.price,
+			Quantity: l.qty,
 		}
 	}
 
@@ -123,60 +148,72 @@ func (ob *OrderBook) Reset(symbol string) {
 	ob.mu.Lock()
 	defer ob.mu.Unlock()
 	ob.Symbol = symbol
+	ob.seq = 0
 	clear(ob.bids)
 	clear(ob.asks)
+	atomic.StoreInt64(&ob.lastUpdateNs, time.Now().UnixNano())
+}
+
+// LastUpdateNs returns the timestamp (ns) of the latest book mutation.
+func (ob *OrderBook) LastUpdateNs() int64 {
+	return atomic.LoadInt64(&ob.lastUpdateNs)
 }
 
 // GetShmSnapshot returns the top N bids (sorted descending) and asks (sorted ascending) as ShmLimitLevel elements.
 func (ob *OrderBook) GetShmSnapshot(depth int) ([]ShmLimitLevel, []ShmLimitLevel) {
-	ob.mu.RLock()
-	defer ob.mu.RUnlock()
-
-	// Extract and sort Bid prices (highest to lowest)
-	bidPrices := make([]float64, 0, len(ob.bids))
-	for p := range ob.bids {
-		bidPrices = append(bidPrices, p)
+	type level struct {
+		price float64
+		qty   float64
 	}
-	sort.Slice(bidPrices, func(i, j int) bool {
-		return bidPrices[i] > bidPrices[j]
+
+	ob.mu.RLock()
+	bidLevels := make([]level, 0, len(ob.bids))
+	for p, q := range ob.bids {
+		bidLevels = append(bidLevels, level{price: p, qty: q})
+	}
+	askLevels := make([]level, 0, len(ob.asks))
+	for p, q := range ob.asks {
+		askLevels = append(askLevels, level{price: p, qty: q})
+	}
+	ob.mu.RUnlock()
+
+	// Sort Bid levels (highest to lowest)
+	sort.Slice(bidLevels, func(i, j int) bool {
+		return bidLevels[i].price > bidLevels[j].price
 	})
 
-	// Extract and sort Ask prices (lowest to highest)
-	askPrices := make([]float64, 0, len(ob.asks))
-	for p := range ob.asks {
-		askPrices = append(askPrices, p)
-	}
-	sort.Float64s(askPrices)
+	// Sort Ask levels (lowest to highest)
+	sort.Slice(askLevels, func(i, j int) bool {
+		return askLevels[i].price < askLevels[j].price
+	})
 
 	// Build the Bid slices up to target depth
 	nBids := depth
-	if len(bidPrices) < nBids {
-		nBids = len(bidPrices)
+	if len(bidLevels) < nBids {
+		nBids = len(bidLevels)
 	}
 	shmBids := make([]ShmLimitLevel, nBids)
 	for i := 0; i < nBids; i++ {
-		p := bidPrices[i]
+		l := bidLevels[i]
 		shmBids[i] = ShmLimitLevel{
-			Price:    p,
-			Quantity: ob.bids[p],
+			Price:    l.price,
+			Quantity: l.qty,
 		}
 	}
 
 	// Build the Ask slices up to target depth
 	nAsks := depth
-	if len(askPrices) < nAsks {
-		nAsks = len(askPrices)
+	if len(askLevels) < nAsks {
+		nAsks = len(askLevels)
 	}
 	shmAsks := make([]ShmLimitLevel, nAsks)
 	for i := 0; i < nAsks; i++ {
-		p := askPrices[i]
+		l := askLevels[i]
 		shmAsks[i] = ShmLimitLevel{
-			Price:    p,
-			Quantity: ob.asks[p],
+			Price:    l.price,
+			Quantity: l.qty,
 		}
 	}
 
 	return shmBids, shmAsks
 }
-
-

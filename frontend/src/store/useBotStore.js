@@ -43,9 +43,10 @@ export const useBotStore = create((set, get) => ({
   // Global state
   selectedSymbol: '',
   wsStatus: 'DISCONNECTED',
-  isSimulated: true,
+  isSimulated: false,
   isStopped: false,
   logs: [],
+  balances: {},
 
   // Per-bot state map: { AVNTUSDT: {...}, BTCUSDT: {...} }
   bots: {},
@@ -267,6 +268,7 @@ export const useBotStore = create((set, get) => ({
     return {
       bots: nextBots,
       selectedSymbol,
+      balances: payload.balances ?? state.balances,
       isSimulated: payload.isSimulated ?? state.isSimulated,
       isStopped: payload.isStopped ?? state.isStopped,
       logs: Array.isArray(payload.logs) ? payload.logs : state.logs,

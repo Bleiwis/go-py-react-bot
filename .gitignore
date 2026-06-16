@@ -4,6 +4,13 @@ go_backend.log
 python_client.log
 log/
 
+# Replay Engine — market & event recordings (JSONL data, not source)
+strategy-python/replay/*/
+
+# Shared memory files
+ob_shm_*.dat
+
+
 # Environment variables and API keys
 .env
 .env.*

@@ -21,7 +21,7 @@ import (
 
 // GetSpotBalance consulta el saldo spot disponible en Bybit (solo USDT y símbolo base)
 func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
-	if c.isSimulated || c.apiKey == "" {
+	if c.apiKey == "" || c.apiSecret == "" {
 		return map[string]float64{
 			"USDT": 10000.0,
 			"BTC":  0.15,
@@ -30,7 +30,7 @@ func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
 
 	endpoint := "/v5/account/wallet-balance"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	queryString := "accountType=UNIFIED"
 	signature := c.GenerateSignature(timestamp, recvWindow, queryString)
@@ -49,10 +49,13 @@ func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
 	}
 	defer resp.Body.Close()
 
-	respBytes, _ := io.ReadAll(resp.Body)
+	respBytes, readErr := io.ReadAll(resp.Body)
+	if readErr != nil {
+		return nil, fmt.Errorf("failed to read response body: %v (status=%d)", readErr, resp.StatusCode)
+	}
 	var respJSON map[string]interface{}
 	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("JSON unmarshal error: %v | status: %d | raw body: %q", err, resp.StatusCode, string(respBytes))
 	}
 
 	retCode, _ := respJSON["retCode"].(float64)
@@ -84,7 +87,10 @@ func (c *BybitClient) GetSpotBalance() (map[string]float64, error) {
 				continue
 			}
 			name, _ := coinMap["coin"].(string)
-			availStr, _ := coinMap["availableToWithdraw"].(string)
+			availStr, _ := coinMap["walletBalance"].(string)
+			if availStr == "" || availStr == "0" {
+				availStr, _ = coinMap["availableToWithdraw"].(string)
+			}
 			avail, _ := strconv.ParseFloat(availStr, 64)
 			balances[name] = avail
 		}
@@ -135,7 +141,7 @@ func NewBybitClient(apiKey, apiSecret string, book *lob.OrderBook, isSimulated b
 		capital:     100.0, // default USDT capital size
 	}
 
-	if !isSimulated && apiKey != "" && apiSecret != "" {
+	if apiKey != "" && apiSecret != "" {
 		client.privateWS = NewBybitPrivateWS(apiKey, apiSecret, baseURL, func(uo *OrderUpdate) {
 			client.mu.RLock()
 			cb := client.OnOrderUpdate
@@ -267,7 +273,7 @@ func (c *BybitClient) GetOrderStatus(symbol string, orderId string) (string, err
 
 	endpoint := "/v5/order/realtime"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	queryString := fmt.Sprintf("category=spot&symbol=%s&orderId=%s", symbol, orderId)
 	signature := c.GenerateSignature(timestamp, recvWindow, queryString)
@@ -342,7 +348,7 @@ func (c *BybitClient) GetOpenOrders(symbol string) ([]*OrderUpdate, error) {
 
 	endpoint := "/v5/order/realtime"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	queryString := fmt.Sprintf("category=spot&symbol=%s", symbol)
 	signature := c.GenerateSignature(timestamp, recvWindow, queryString)
@@ -448,11 +454,11 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 			log.Printf("⚠️ Maker Filter modified order price from %.4f to %.4f", price, adjustedPrice)
 		}
 
-		// Overwrite size dynamically if USDT capital target is specified
+		// Overwrite size dynamically from USDT capital target only for BUY entries.
 		c.mu.RLock()
 		capUSDT := c.capital
 		c.mu.RUnlock()
-		if capUSDT > 0 && adjustedPrice > 0 {
+		if (side == "BUY" || side == "Buy") && capUSDT > 0 && adjustedPrice > 0 {
 			qty = capUSDT / adjustedPrice
 			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
 			qty, _ = strconv.ParseFloat(qtyStr, 64)
@@ -472,11 +478,11 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 			}
 		}
 
-		// Overwrite size dynamically if USDT capital target is specified
+		// Overwrite size dynamically from USDT capital target only for BUY entries.
 		c.mu.RLock()
 		capUSDT := c.capital
 		c.mu.RUnlock()
-		if capUSDT > 0 && adjustedPrice > 0 {
+		if (side == "BUY" || side == "Buy") && capUSDT > 0 && adjustedPrice > 0 {
 			qty = capUSDT / adjustedPrice
 			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
 			qty, _ = strconv.ParseFloat(qtyStr, 64)
@@ -510,7 +516,7 @@ func (c *BybitClient) PlaceOrder(side string, symbol string, price float64, qty 
 	// Live API Execution
 	endpoint := "/v5/order/create"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	var reqBody map[string]interface{}
 	if orderType == "Market" || orderType == "MARKET" {
@@ -594,11 +600,11 @@ func (c *BybitClient) PlaceOrderWithStopLoss(side string, symbol string, price f
 			log.Printf("⚠️ Maker Filter modified order price from %.4f to %.4f", price, adjustedPrice)
 		}
 
-		// Overwrite size dynamically if USDT capital target is specified
+		// Overwrite size dynamically from USDT capital target only for BUY entries.
 		c.mu.RLock()
 		capUSDT := c.capital
 		c.mu.RUnlock()
-		if capUSDT > 0 && adjustedPrice > 0 {
+		if (side == "BUY" || side == "Buy") && capUSDT > 0 && adjustedPrice > 0 {
 			qty = capUSDT / adjustedPrice
 			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
 			qty, _ = strconv.ParseFloat(qtyStr, 64)
@@ -618,11 +624,11 @@ func (c *BybitClient) PlaceOrderWithStopLoss(side string, symbol string, price f
 			}
 		}
 
-		// Overwrite size dynamically if USDT capital target is specified
+		// Overwrite size dynamically from USDT capital target only for BUY entries.
 		c.mu.RLock()
 		capUSDT := c.capital
 		c.mu.RUnlock()
-		if capUSDT > 0 && adjustedPrice > 0 {
+		if (side == "BUY" || side == "Buy") && capUSDT > 0 && adjustedPrice > 0 {
 			qty = capUSDT / adjustedPrice
 			qtyStr := strconv.FormatFloat(qty, 'f', qtyPrecision, 64)
 			qty, _ = strconv.ParseFloat(qtyStr, 64)
@@ -656,7 +662,7 @@ func (c *BybitClient) PlaceOrderWithStopLoss(side string, symbol string, price f
 	// Live API Execution
 	endpoint := "/v5/order/create"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	var reqBody map[string]interface{}
 	if orderType == "Market" || orderType == "MARKET" {
@@ -768,7 +774,7 @@ func (c *BybitClient) AmendOrder(orderId string, symbol string, newPrice float64
 
 	endpoint := "/v5/order/amend"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	qtyPrecision, pricePrecision := c.GetSymbolPrecisions(symbol)
 	reqBody := map[string]interface{}{
@@ -819,7 +825,7 @@ func (c *BybitClient) CancelAllOrders(symbol string) error {
 
 	endpoint := "/v5/order/cancel-all"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	reqBody := map[string]interface{}{
 		"category": "spot",
@@ -866,7 +872,7 @@ func (c *BybitClient) CancelOrder(symbol string, orderId string) error {
 
 	endpoint := "/v5/order/cancel"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	reqBody := map[string]interface{}{
 		"category": "spot",
@@ -905,7 +911,6 @@ func (c *BybitClient) CancelOrder(symbol string, orderId string) error {
 	return nil
 }
 
-
 // PlaceEmergencyStopMarket sends a signed reduceOnly market order to close a position immediately.
 func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty float64) (string, error) {
 	orderId := fmt.Sprintf("emerg_mkt_%d", time.Now().UnixNano())
@@ -918,7 +923,7 @@ func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty f
 
 	endpoint := "/v5/order/create"
 	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	recvWindow := "5000"
+	recvWindow := "30000"
 
 	qtyPrecision, _ := c.GetSymbolPrecisions(symbol)
 	reqBody := map[string]interface{}{
@@ -927,6 +932,9 @@ func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty f
 		"side":      side,
 		"orderType": "Market",
 		"qty":       strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+	}
+	if side == "BUY" || side == "Buy" {
+		reqBody["marketUnit"] = "baseCoin"
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)
@@ -960,6 +968,72 @@ func (c *BybitClient) PlaceEmergencyStopMarket(symbol string, side string, qty f
 	result, ok := respJSON["result"].(map[string]interface{})
 	if !ok {
 		return "", fmt.Errorf("failed to parse emergency order response")
+	}
+
+	apiOrderId, _ := result["orderId"].(string)
+	return apiOrderId, nil
+}
+
+// PlaceStopMarketOrder sends a signed conditional market order to act as a Stop Loss.
+func (c *BybitClient) PlaceStopMarketOrder(side string, symbol string, triggerPrice float64, qty float64) (string, error) {
+	orderId := fmt.Sprintf("sl_mkt_%d", time.Now().UnixNano())
+
+	if c.isSimulated {
+		log.Printf("[SIMULATOR] Placed conditional Stop Market order (%s) for %s [Trigger: %.6f, Qty: %.4f] [ID: %s]",
+			side, symbol, triggerPrice, qty, orderId)
+		return orderId, nil
+	}
+
+	endpoint := "/v5/order/create"
+	timestamp := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	recvWindow := "30000"
+
+	qtyPrecision, pricePrecision := c.GetSymbolPrecisions(symbol)
+	reqBody := map[string]interface{}{
+		"category":     "spot",
+		"symbol":       symbol,
+		"side":         side,
+		"orderType":    "Market",
+		"qty":          strconv.FormatFloat(qty, 'f', qtyPrecision, 64),
+		"triggerPrice": strconv.FormatFloat(triggerPrice, 'f', pricePrecision, 64),
+		"triggerBy":    "LastPrice",
+		"orderFilter":  "StopOrder",
+	}
+	if side == "BUY" || side == "Buy" {
+		reqBody["marketUnit"] = "baseCoin"
+	}
+
+	bodyBytes, _ := json.Marshal(reqBody)
+	signature := c.GenerateSignature(timestamp, recvWindow, string(bodyBytes))
+
+	req, _ := http.NewRequest("POST", c.baseURL+endpoint, bytes.NewBuffer(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-BAPI-API-KEY", c.apiKey)
+	req.Header.Set("X-BAPI-SIGN", signature)
+	req.Header.Set("X-BAPI-TIMESTAMP", timestamp)
+	req.Header.Set("X-BAPI-RECV-WINDOW", recvWindow)
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, _ := io.ReadAll(resp.Body)
+	var respJSON map[string]interface{}
+	if err := json.Unmarshal(respBytes, &respJSON); err != nil {
+		return "", err
+	}
+
+	retCode, _ := respJSON["retCode"].(float64)
+	if retCode != 0 {
+		return "", fmt.Errorf("Bybit API error %d: %s", int(retCode), respJSON["retMsg"])
+	}
+
+	result, ok := respJSON["result"].(map[string]interface{})
+	if !ok {
+		return "", fmt.Errorf("failed to parse stop market order response")
 	}
 
 	apiOrderId, _ := result["orderId"].(string)
@@ -1009,5 +1083,3 @@ func (c *BybitClient) IsStopped() bool {
 	defer c.mu.RUnlock()
 	return c.isStopped
 }
-
-

@@ -160,7 +160,7 @@ export default function TradingViewChart({ symbol, priceSeries, trades }) {
   const containerRef = useRef(null);
   const chartRef = useRef(null);
   const candleSeriesRef = useRef(null);
-  const [timeframeSec, setTimeframeSec] = useState(60);
+  const [timeframeSec, setTimeframeSec] = useState(300);
   const [historyKlines, setHistoryKlines] = useState([]);
   const lastSymbolTimeframeRef = useRef("");
 
